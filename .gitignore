@@ -1,0 +1,12 @@
+.env
+.env.local
+last_tts.wav
+chat_logs/
+VSnapshot/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.DS_Store
+*.sqlite
