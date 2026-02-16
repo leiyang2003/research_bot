@@ -8,6 +8,7 @@ import asyncio
 import html as html_module
 import json
 import os
+import tempfile
 import re
 import sys
 import threading
@@ -15,10 +16,12 @@ import time
 import webbrowser
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 _script_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(_script_dir))
 
+import requests
 from dotenv import load_dotenv
 load_dotenv(_script_dir / ".env")
 
@@ -44,6 +47,7 @@ import ChatBot_OpenClaw as _cb
 stream_chat = _cb.stream_chat
 _append_conversation_log = _cb._append_conversation_log
 _history_to_tuples = _cb._history_to_tuples
+from bot3_plot_director import plan_actions_with_llm as _bot3_plan_actions
 
 # Import run_snap from dynamic-prompt (Visual Snapshot)
 import importlib.util
@@ -51,16 +55,195 @@ _spec = importlib.util.spec_from_file_location("dynamic_prompt", _script_dir / "
 _dp = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_dp)
 run_snap = _dp.run_snap
-CHAT_LOG_DIR = _dp.CHAT_LOG_DIR
+
+# Scope dynamic-prompt artifacts by bot workspace when available, so /snap artifacts
+# (story.md / snap_state.json / design / snapshots) are isolated per bot.
+def _configure_bot_scoped_dynamic_prompt_dirs(bot_id: str | None) -> None:
+    global CHAT_LOG_DIR
+    if bot_id:
+        _bot_log_dir_local = _dp.CHAT_LOG_DIR / bot_id
+        _dp.CHAT_LOG_DIR = _bot_log_dir_local
+        _dp.CONVERSATIONS_LOG = _bot_log_dir_local / "conversations.jsonl"
+        _dp.SNAP_LOG_DIR = _bot_log_dir_local / "snaps"
+        _dp.SNAP_STATE_FILE = _bot_log_dir_local / "snap_state.json"
+        _dp.SNAP_CHARACTER_DESIGN_FILE = _bot_log_dir_local / "snap_character_design.txt"
+    _bot_log_dir_local = _dp.CHAT_LOG_DIR
+    _bot_log_dir_local.mkdir(parents=True, exist_ok=True)
+    _dp.CHAT_LOG_DIR = _bot_log_dir_local
+    CHAT_LOG_DIR = _dp.CHAT_LOG_DIR
+
 
 # Per-bot state file so each bot has its own chat state (fixes shared Ani persona when switching bots)
 _workspace_env = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
 if _workspace_env:
     _bot_id = Path(_workspace_env).name
-    TELEGRAM_STATES_FILE = CHAT_LOG_DIR / _bot_id / "qx_states.json"
+else:
+    _bot_id = None
+
+_configure_bot_scoped_dynamic_prompt_dirs(_bot_id)
+if _bot_id:
+    TELEGRAM_STATES_FILE = CHAT_LOG_DIR / "qx_states.json"
     TELEGRAM_STATES_FILE.parent.mkdir(parents=True, exist_ok=True)
 else:
     TELEGRAM_STATES_FILE = CHAT_LOG_DIR / "qx_states.json"
+
+IS_BOT3 = _bot_id == "bot_3" if _workspace_env else False
+IS_BOT4 = _bot_id == "bot_4" if _workspace_env else False
+BOT4_PENDING_MODE = "awaiting_confirmation"
+BOT3_PROACTIVE_ENABLED = os.environ.get("BOT3_PROACTIVE_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+BOT3_PROGRESS_HEADER_ENABLED = os.environ.get("BOT3_PROGRESS_HEADER", "0").strip().lower() in ("1", "true", "yes", "on")
+
+BOT3_SCENES = {
+    "street": {
+        "title": "街道",
+        "summary": "夜晚街道有些安静，路灯下能听见远处车声。",
+        "exits": ["home", "cafe", "park"],
+        "hooks": ["天气开始转凉", "附近便利店快关门"],
+    },
+    "home": {
+        "title": "家里",
+        "summary": "客厅灯是暖色的，沙发和餐桌都很整洁，适合慢下来聊天。",
+        "exits": ["street"],
+        "hooks": ["冰箱里还有食材", "阳台上能看到城市夜景"],
+    },
+    "cafe": {
+        "title": "咖啡店",
+        "summary": "店内放着轻音乐，人不多，适合交换近况。",
+        "exits": ["street", "park"],
+        "hooks": ["店员刚端来热饮", "窗外开始下小雨"],
+    },
+    "park": {
+        "title": "公园",
+        "summary": "夜风有点凉，树影在路灯下晃动。",
+        "exits": ["street", "cafe"],
+        "hooks": ["远处有人在遛狗", "长椅上适合坐下来谈心"],
+    },
+}
+
+BOT3_MOVE_KEYWORDS = {
+    "home": ["回家", "回去", "回到家", "去家里", "回我们家"],
+    "cafe": ["去咖啡店", "喝咖啡", "去店里", "找个店坐坐"],
+    "park": ["去公园", "散步", "走走", "吹吹风"],
+    "street": ["出门", "上街", "回到街上"],
+}
+
+
+def _default_story_state() -> dict:
+    return {
+        "current_scene": "street",
+        "plot_stage": 0,
+        "turn_count": 0,
+        "recent_events": [],
+    }
+
+
+def _sanitize_story_state(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        return _default_story_state()
+    state = _default_story_state()
+    current_scene = raw.get("current_scene")
+    if isinstance(current_scene, str) and current_scene in BOT3_SCENES:
+        state["current_scene"] = current_scene
+    plot_stage = raw.get("plot_stage")
+    if isinstance(plot_stage, int) and plot_stage >= 0:
+        state["plot_stage"] = plot_stage
+    turn_count = raw.get("turn_count")
+    if isinstance(turn_count, int) and turn_count >= 0:
+        state["turn_count"] = turn_count
+    recent_events = raw.get("recent_events")
+    if isinstance(recent_events, list):
+        clean_events = [str(x) for x in recent_events[-8:]]
+        state["recent_events"] = clean_events
+    return state
+
+
+def _bot3_execute_actions(story_state: dict, actions: list[dict]) -> list[str]:
+    notes: list[str] = []
+    for action in actions:
+        action_type = action.get("type")
+        if action_type == "MOVE_SCENE":
+            target = action.get("target_scene")
+            current = story_state.get("current_scene", "street")
+            if target not in BOT3_SCENES:
+                continue
+            if target != current and target not in BOT3_SCENES[current]["exits"]:
+                notes.append(f"现在没法从{BOT3_SCENES[current]['title']}直接去{BOT3_SCENES[target]['title']}，先换条路。")
+                continue
+            story_state["current_scene"] = target
+            summary = BOT3_SCENES[target]["summary"]
+            note = f"好，我们去{BOT3_SCENES[target]['title']}。{summary}"
+            notes.append(note)
+            story_state["recent_events"].append(f"场景切换到{BOT3_SCENES[target]['title']}")
+            story_state["recent_events"] = story_state["recent_events"][-8:]
+            continue
+
+        if action_type == "ADVANCE_PLOT":
+            scene_id = story_state.get("current_scene", "street")
+            hooks = BOT3_SCENES.get(scene_id, BOT3_SCENES["street"]).get("hooks") or []
+            hook = action.get("hook")
+            if not hook:
+                stage = int(story_state.get("plot_stage", 0))
+                hook = hooks[stage % len(hooks)] if hooks else "周围环境悄悄发生了变化"
+            story_state["plot_stage"] = int(story_state.get("plot_stage", 0)) + 1
+            notes.append(f"我想把剧情往前推一点：{hook}。")
+            story_state["recent_events"].append(f"主动推进：{hook}")
+            story_state["recent_events"] = story_state["recent_events"][-8:]
+    return notes
+
+
+def _bot3_runtime_prompt(story_state: dict) -> str:
+    scene_id = story_state.get("current_scene", "street")
+    scene = BOT3_SCENES.get(scene_id, BOT3_SCENES["street"])
+    recent = story_state.get("recent_events", [])[-5:]
+    recent_text = "\n".join(f"- {x}" for x in recent) if recent else "- 暂无"
+    exits = ", ".join(scene.get("exits", []))
+    return (
+        "[BOT3_SCENE_RUNTIME]\n"
+        f"current_scene: {scene_id} ({scene['title']})\n"
+        f"scene_summary: {scene['summary']}\n"
+        f"reachable_scenes: {exits}\n"
+        "recent_story_events:\n"
+        f"{recent_text}\n"
+        "Instruction: Keep continuity with current scene. You may proactively advance the story naturally, "
+        "and when user asks to move scene, follow it smoothly."
+    )
+
+
+def _bot3_progress_header(actions: list[dict], state_before: dict, state_after: dict) -> str:
+    if not actions:
+        return "【剧情推进】未触发，继续沿用当前剧情。"
+
+    details: list[str] = []
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        action_type = action.get("type")
+        if action_type == "MOVE_SCENE":
+            target = action.get("target_scene")
+            if isinstance(target, str) and target in BOT3_SCENES:
+                title = BOT3_SCENES[target].get("title", target)
+                details.append(f"触发场景切换：{title}")
+                continue
+            details.append("触发场景切换：未知场景")
+            continue
+
+        if action_type == "ADVANCE_PLOT":
+            hook = str(action.get("hook") or "").strip()
+            if hook:
+                details.append(f"触发剧情推进：{hook}")
+            else:
+                details.append("触发剧情推进：情节自然延续")
+
+    if not details:
+        return "【剧情推进】未触发可读动作，保持当前剧情。"
+
+    # Add a concrete result hint when possible.
+    before_scene = BOT3_SCENES.get(state_before.get("current_scene", "street"), {}).get("title", "street")
+    after_scene = BOT3_SCENES.get(state_after.get("current_scene", "street"), {}).get("title", "street")
+    if before_scene != after_scene:
+        details.append(f"场景结果：{before_scene} -> {after_scene}")
+
+    return "【剧情推进】" + "；".join(details)
 
 # --- Configuration HTML (mask secrets: show only set/not set or last 4 chars) ---
 _SECRET_KEYS = frozenset({"TELEGRAM_BOT_TOKEN", "XAI_API_KEY", "OPENAI_API_KEY", "GROK_API_KEY", "DASHSCOPE_API_KEY"})
@@ -79,7 +262,7 @@ def _build_config() -> dict:
     env_vars = [
         "TELEGRAM_PERSONA_FILE", "TELEGRAM_BOT_TOKEN", "XAI_API_KEY", "CHATBOT_WORKSPACE", "SNAP_NUM_IMAGES",
         "SKILL_EXEC_ENABLED", "SKILL_EXEC_TIMEOUT", "MEMORY_SEARCH_ENABLED", "OPENAI_API_KEY",
-        "GROK_CHAT_MODEL", "GROK_API_KEY", "DASHSCOPE_API_KEY",
+        "GROK_CHAT_MODEL", "GROK_API_KEY", "DASHSCOPE_API_KEY", "SNAP_CHAT_BACKEND", "SNAP_DISABLE_LAN_FALLBACK",
         "MEMORY_MAX_CONTEXT_CHARS", "MEMORY_FLUSH_HISTORY_TURNS", "MEMORY_FLUSH_ESTIMATED_TOKENS",
         "MEMORY_INDEX_PATH", "MEMORY_EMBEDDING_PROVIDER", "MEMORY_MAX_RESULTS", "MEMORY_MAX_SNIPPET_CHARS",
     ]
@@ -168,10 +351,13 @@ def _build_config() -> dict:
     }
 
     commands = {
-        "/start": "Welcome message; lists /snap.",
-        "/snap": f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context.",
+        "/start": "Welcome message; lists /snap." if not IS_BOT4 else "Start note mode.",
         "/clear": "Clear this chat's history and global long-term memory (MEMORY.md, memory/*.md, vector index).",
     }
+    if IS_BOT4:
+        commands["/r"] = "Confirm rewritten note and store it in vector memory."
+    else:
+        commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
 
     return {
         "env": env,
@@ -251,7 +437,7 @@ def _run_config_browser():
 
 
 def _load_states() -> dict:
-    """Load persisted chat states from JSON. Returns {chat_id: {history, character_prompt}} with int keys."""
+    """Load persisted chat states from JSON. Returns per-chat dict with history, prompt, and optional story_state."""
     if not TELEGRAM_STATES_FILE.exists():
         return {}
     try:
@@ -276,7 +462,25 @@ def _load_states() -> dict:
             last_snap = v.get("last_snap_entry_count")
             if last_snap is not None and not isinstance(last_snap, int):
                 last_snap = None
-            out[cid] = {"history": history, "character_prompt": prompt, "last_snap_entry_count": last_snap}
+            story_state = _sanitize_story_state(v.get("story_state")) if IS_BOT3 else None
+            raw_note = v.get("bot4_raw_note")
+            draft_note = v.get("bot4_draft_note")
+            mode = v.get("bot4_mode")
+            if mode != BOT4_PENDING_MODE:
+                mode = "idle"
+            if not isinstance(raw_note, str):
+                raw_note = ""
+            if not isinstance(draft_note, str):
+                draft_note = ""
+            out[cid] = {
+                "history": history,
+                "character_prompt": prompt,
+                "last_snap_entry_count": last_snap,
+                "story_state": story_state,
+                "bot4_raw_note": raw_note,
+                "bot4_draft_note": draft_note,
+                "bot4_mode": mode,
+            }
         return out
     except Exception:
         return {}
@@ -293,6 +497,12 @@ def _save_states() -> None:
                 "character_prompt": state.get("character_prompt") or "",
                 "last_snap_entry_count": state.get("last_snap_entry_count"),
             }
+            if IS_BOT3:
+                raw[str(cid)]["story_state"] = _sanitize_story_state(state.get("story_state"))
+            if IS_BOT4:
+                raw[str(cid)]["bot4_raw_note"] = state.get("bot4_raw_note") or ""
+                raw[str(cid)]["bot4_draft_note"] = state.get("bot4_draft_note") or ""
+                raw[str(cid)]["bot4_mode"] = state.get("bot4_mode") or "idle"
         with open(TELEGRAM_STATES_FILE, "w", encoding="utf-8") as f:
             json.dump(raw, f, ensure_ascii=False, indent=0)
     except Exception:
@@ -334,7 +544,21 @@ async def send_text_chunked(bot, chat_id: int, text: str) -> None:
 
 def get_state(chat_id: int):
     if chat_id not in user_states:
-        user_states[chat_id] = {"history": [], "character_prompt": DEFAULT_PERSONA, "last_snap_entry_count": None}
+        user_states[chat_id] = {
+            "history": [],
+            "character_prompt": DEFAULT_PERSONA,
+            "last_snap_entry_count": None,
+            "story_state": _default_story_state() if IS_BOT3 else None,
+        }
+    elif IS_BOT3 and not isinstance(user_states[chat_id].get("story_state"), dict):
+        user_states[chat_id]["story_state"] = _default_story_state()
+    if IS_BOT4:
+        if not isinstance(user_states[chat_id].get("bot4_mode"), str):
+            user_states[chat_id]["bot4_mode"] = "idle"
+        if not isinstance(user_states[chat_id].get("bot4_raw_note"), str):
+            user_states[chat_id]["bot4_raw_note"] = ""
+        if not isinstance(user_states[chat_id].get("bot4_draft_note"), str):
+            user_states[chat_id]["bot4_draft_note"] = ""
     return user_states[chat_id]
 
 
@@ -469,6 +693,98 @@ def _is_news_summary_intent(text: str) -> bool:
     if not any(p in lower for p in trigger_phrases):
         return False
     return any(v in lower for v in request_verbs)
+
+
+def _is_web_search_intent(text: str) -> bool:
+    """True when user asks for an explicit web search task."""
+    lower = (text or "").lower()
+    if not lower:
+        return False
+
+    # Keep knowledge questions in normal chat mode.
+    knowledge_prompts = (
+        "what do you know",
+        "do you know",
+        "can you tell me",
+        "你知道",
+        "你了解",
+        "你能告诉",
+        "tell me about",
+    )
+    if any(p in lower for p in knowledge_prompts):
+        return False
+
+    triggers = (
+        "web search",
+        "web_search",
+        "internet search",
+        "online research",
+        "research from web",
+        "search from web",
+        "web based research",
+        "web-based research",
+        "网络搜索",
+        "网络检索",
+        "在线研究",
+        "在线检索",
+    )
+    if not any(t in lower for t in triggers):
+        return False
+
+    request_verbs = (
+        "help me",
+        "can you",
+        "could you",
+        "please",
+        "run",
+        "start",
+        "do",
+        "search",
+        "research",
+        "查",
+        "查一查",
+        "找",
+        "请",
+        "给我",
+    )
+    return any(v in lower for v in request_verbs)
+
+
+def _extract_web_search_query(text: str) -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+
+    patterns = [
+        r"(?i)web[_\-\s]*search\s*(?:on|about|for)?\s*[:：]?\s*(.+)",
+        r"(?i)internet\s+search\s*(?:on|about|for)?\s*[:：]?\s*(.+)",
+        r"(?i)online\s+research\s*(?:on|about|for)?\s*[:：]?\s*(.+)",
+        r"(?i)research\s+from\s+web\s*[:：]?\s*(.+)",
+        r"(?i)search\s+from\s+web\s*[:：]?\s*(.+)",
+        r"(?i)网络搜索\s*[:：]?\s*(.+)",
+        r"(?i)网络检索\s*[:：]?\s*(.+)",
+        r"(?i)在线研究\s*[:：]?\s*(.+)",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, raw, flags=re.I)
+        if m:
+            return m.group(1).strip().strip("`\"'")
+
+    lowered = raw.lower()
+    if "web search" in lowered:
+        return raw[lowered.find("web search") + len("web search"):].strip(" :：、,:-")
+    if "web_search" in lowered:
+        return raw[lowered.find("web_search") + len("web_search"):].strip(" :：、,:-")
+    if "internet search" in lowered:
+        return raw[lowered.find("internet search") + len("internet search"):].strip(" :：、,:-")
+    if "online research" in lowered:
+        return raw[lowered.find("online research") + len("online research"):].strip(" :：、,:-")
+    if "research from web" in lowered:
+        return raw[lowered.find("research from web") + len("research from web"):].strip(" :：、,:-")
+    if "search from web" in lowered:
+        return raw[lowered.find("search from web") + len("search from web"):].strip(" :：、,:-")
+
+    return ""
 
 
 def _extract_news_summary_request(text: str) -> tuple[str, str, str]:
@@ -809,6 +1125,42 @@ async def _run_news_summary_and_send(
         _append_conversation_log(character_prompt or "", f"[Background news summary] {date_token} ({timezone_label})", preview[:3000])
 
 
+async def _run_web_search_and_send(
+    bot,
+    chat_id: int,
+    character_prompt: str,
+    query: str,
+) -> None:
+    timeout = int(os.environ.get("SKILL_EXEC_TIMEOUT", "900"))
+    output = await asyncio.to_thread(
+        _cb.execute_skill_script,
+        "Web Search",
+        {"query": query, "output_dir": "/Users/leiyang/Desktop/Coding/telegramBOT/workspace/bot_2/reports/web_search", "max_items": "12"},
+        timeout,
+    )
+
+    if output.startswith("[Skill exit") or output.startswith("[Skill exec error]"):
+        await send_text_chunked(
+            bot,
+            chat_id,
+            "Web search failed. I can retry if you want.\n\n" + output[:2000],
+        )
+        _append_conversation_log(character_prompt or "", f"[Background web search] {query}", output[:2000])
+        return
+
+    report, path = _extract_skill_report_and_path(output, "web_search")
+    done_msg = f"Web search report is ready: {query}"
+    if path:
+        done_msg += f"\nSaved to: {path}"
+    await send_text_chunked(bot, chat_id, done_msg)
+
+    if report:
+        preview_limit = 12000
+        preview = report if len(report) <= preview_limit else (report[:preview_limit] + "\n\n[Truncated in chat. Full report is saved to file.]")
+        await send_text_chunked(bot, chat_id, preview)
+        _append_conversation_log(character_prompt or "", f"[Background web search] {query}", preview[:3000])
+
+
 def _history_to_entries(history: list) -> list[dict]:
     """Convert [(user, asst), ...] to [{user, assistant}, ...] for run_snap."""
     return [{"user": u, "assistant": a} for u, a in history]
@@ -817,8 +1169,11 @@ def _history_to_entries(history: list) -> list[dict]:
 def _run_snap_to_completion(entries: list, character_prompt: str, xai_key: str, last_snap_entry_count: int | None = None):
     """Sync: consume run_snap, return (gallery_list, story, error_msg, new_snap_count). error_msg is None on success; new_snap_count is len(entries) on success for caller to persist."""
     last_status = ""
+    snap_backend = (os.environ.get("SNAP_CHAT_BACKEND", "grok") or "grok").strip().lower()
+    if snap_backend not in {"grok", "lan"}:
+        snap_backend = "grok"
     for gallery_list, status_msg, _, story in run_snap(
-        [], character_prompt, "grok", xai_key, entries=entries, last_snap_entry_count=last_snap_entry_count
+        [], character_prompt, snap_backend, xai_key, entries=entries, last_snap_entry_count=last_snap_entry_count
     ):
         last_status = status_msg or last_status
         if story and len(gallery_list) >= _dp.SNAP_NUM_IMAGES:
@@ -826,10 +1181,200 @@ def _run_snap_to_completion(entries: list, character_prompt: str, xai_key: str, 
     return ([], "", last_status or "Snapshot generation failed.", None)
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Hi! Chat with me (memory & skills enabled), or use /snap to generate a Visual Snapshot from our conversation."
+def _build_single_turn_chat(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    chat_backend: str = "grok",
+    xai_key: str = "",
+    max_tokens: int = 1200,
+    temperature: float = 0.3,
+) -> tuple[str, str]:
+    """Call chat API once and return (reply, error)."""
+    if chat_backend == "grok":
+        api_key = (xai_key or "").strip() or (os.environ.get("XAI_API_KEY") or "").strip()
+        if not api_key:
+            return "", "Grok API key 未配置，无法执行改写/查询。"
+    url, headers = _cb._get_chat_config(chat_backend, xai_key)
+    payload = {
+        "messages": [
+            {"role": "system", "content": (system_prompt or "").strip()},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": False,
+    }
+    if (chat_backend or "grok").strip().lower() == "grok":
+        payload["model"] = os.environ.get("GROK_CHAT_MODEL", "grok-4")
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=60)
+        resp.raise_for_status()
+        data = resp.json()
+        return ((data.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip(), ""
+    except Exception as exc:
+        return "", str(exc)
+
+
+def _transcribe_voice_to_text(audio_path: str, *, api_key: str = "") -> tuple[str, str]:
+    """Transcribe a voice file with Whisper (`audio.transcriptions.create`)."""
+    key = (api_key or "").strip() or (os.environ.get("OPENAI_API_KEY") or "").strip()
+    if not key:
+        return "", "OPENAI_API_KEY 未配置，无法做语音转写。"
+
+    # Use direct HTTP API call for better compatibility with environment package versions
+    # (avoids SDK-specific constructor kwargs mismatch like `proxies`).
+    try:
+        with open(audio_path, "rb") as f:
+            resp = requests.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {key}"},
+                data={"model": "whisper-1"},
+                files={"file": (Path(audio_path).name, f)},
+                timeout=120,
+            )
+        resp.raise_for_status()
+        raw = resp.text or ""
+        try:
+            result = resp.json()
+            text = (result.get("text") or "").strip()
+        except Exception:
+            text = raw.strip()
+        if not text:
+            return "", "语音转写返回空内容。"
+        return text, ""
+    except requests.RequestException as exc:
+        return "", f"语音转写失败：{exc}"
+    except Exception as exc:
+        return "", f"语音转写失败：{exc}"
+
+
+def _rewrite_note_with_lm(original_text: str, *, instruction: str | None = None, context: str = "") -> tuple[str, str]:
+    cleaned = (original_text or "").strip()
+    if not cleaned:
+        return "", "内容为空，无法改写。"
+    system_prompt = (
+        "你是“写作修订助手”。任务：在不新增、不删减、不更改事实细节的前提下，"
+        "修正语法错误并优化可读性，尽量保持原文口吻和意思。只输出最终文本，不要加解释。"
     )
+    if context:
+        user_prompt = f"当前文本：\n{cleaned}\n\n请先说明：{context}\n\n只返回改写后的文本。"
+    elif instruction:
+        user_prompt = f"当前文本：\n{cleaned}\n\n请按用户要求改写：\n{instruction}\n\n只返回改写后的文本。"
+    else:
+        user_prompt = f"请重写下列文本，让其更清晰且语法正确，但不增加、删减或更改事实：\n{cleaned}"
+    rewritten, err = _build_single_turn_chat(
+        system_prompt,
+        user_prompt,
+        chat_backend="grok",
+        temperature=0.2,
+        max_tokens=1200,
+    )
+    if err:
+        return cleaned, err
+    rewritten = (rewritten or "").strip()
+    if not rewritten:
+        return cleaned, "改写结果为空。"
+    return rewritten, ""
+
+
+def _persist_note_to_memory(note_text: str) -> tuple[bool, str]:
+    note = (note_text or "").strip()
+    if not note:
+        return False, "笔记为空，不需要保存。"
+    workspace = getattr(_cb, "WORKSPACE_DIR", None)
+    if not workspace:
+        return False, "未配置 WORKSPACE_DIR。"
+    workspace_path = Path(workspace)
+    try:
+        memory_path = workspace_path / "MEMORY.md"
+        daily_path = workspace_path / "memory" / f"{datetime.now().strftime('%Y-%m-%d')}.md"
+        _cb.append_to_memory_file(memory_path, note, daily_prefix=False)
+        _cb.append_to_memory_file(daily_path, note, daily_prefix=True)
+        _cb._build_memory_index()
+        return True, str(daily_path)
+    except Exception as exc:
+        return False, f"保存失败：{exc}"
+
+
+def _reset_bot4_pending(state: dict[str, Any]) -> None:
+    if not isinstance(state, dict):
+        return
+    state["bot4_mode"] = "idle"
+    state["bot4_raw_note"] = ""
+    state["bot4_draft_note"] = ""
+
+
+def _answer_from_memory_only(question: str, *, xai_key: str = "") -> tuple[str, str]:
+    question = (question or "").strip()
+    if not question:
+        return "问题为空，请直接提问。", ""
+    try:
+        _cb._build_memory_index()
+    except Exception:
+        pass
+    snippets = _cb.memory_search(question)
+    if not snippets:
+        return "当前向量数据库里没有可直接用于回答该问题的内容。", ""
+    language = _detect_query_language(question)
+    if language == "中文":
+        language_instruction = "请使用中文回答，并且仅使用检索结果中的信息。"
+    elif language == "English":
+        language_instruction = "Answer in English, and only use information from the retrieved content."
+    elif language == "日语":
+        language_instruction = "質問の言語に合わせて回答してください。回答は検索結果の内容のみに基づいてください。"
+    elif language == "俄语":
+        language_instruction = "Отвечайте на русском языке и используйте только информацию из найденного материала."
+    elif language == "韩语":
+        language_instruction = "검색된 내용만 사용하여 질문과 같은 언어로 답변하세요."
+    else:
+        language_instruction = "请识别问题语言并保持一致，不得使用检索结果以外的信息。"
+    system_prompt = (
+        "你是只读型问答助手。只允许使用下方“Long-term memory (relevant)”中的内容回答，"
+        "严禁加入数据库之外的推断或新增事实。如果证据不足，请明确说“材料不足”。"
+        f"{language_instruction}"
+    )
+    user_prompt = f"问题：\n{question}\n\n检索结果：\n{snippets}"
+    reply, err = _build_single_turn_chat(
+        system_prompt,
+        user_prompt,
+        chat_backend="grok",
+        xai_key=xai_key,
+        temperature=0.2,
+        max_tokens=1200,
+    )
+    if err:
+        return "向量检索应答失败，请稍后重试。", err
+    reply = (reply or "").strip()
+    if not reply:
+        return "材料不足，暂时无法给出明确答案。", ""
+    return reply, ""
+
+
+def _detect_query_language(text: str) -> str:
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "中文"
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "日语"
+    if re.search(r"[\u0400-\u04ff]", text):
+        return "俄语"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "韩语"
+    if re.search(r"[A-Za-z]", text):
+        return "English"
+    return "other"
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if IS_BOT4:
+        await update.message.reply_text(
+            "Hi! Send a voice message to record a thought. "
+            "I will rewrite it for clarity and grammar, then wait for /r to save."
+        )
+    else:
+        await update.message.reply_text(
+            "Hi! Chat with me (memory & skills enabled), or use /snap to generate a Visual Snapshot from our conversation."
+        )
 
 
 async def on_error(update: Update | None, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -854,6 +1399,12 @@ async def cmd_snap(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot = context.bot
     entries = _history_to_entries(state["history"])
     character_prompt = state["character_prompt"] or ""
+    if IS_BOT3:
+        character_prompt = (
+            character_prompt
+            + "\n\n"
+            + "【System constraint】本次 /snap 生成的故事正文请用日语（日文）完整撰写，不要使用中文或英文。"
+        )
     xai_key = os.environ.get("XAI_API_KEY", "").strip()
 
     async def _do_snap_and_send():
@@ -880,7 +1431,7 @@ async def cmd_snap(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _clear_global_memory() -> str:
-    """Clear MEMORY.md, memory/*.md, and .memory_index.sqlite. Return '' on success, error message on failure."""
+    """Clear long-term memory files and vector index artifacts. Return '' on success, error message on failure."""
     try:
         workspace_dir = getattr(_cb, "WORKSPACE_DIR", None)
         if workspace_dir is None:
@@ -891,16 +1442,40 @@ def _clear_global_memory() -> str:
             mem_md.write_text("", encoding="utf-8")
         memory_dir = workspace_dir / "memory"
         if memory_dir.is_dir():
-            for f in memory_dir.glob("*.md"):
+            for f in sorted(memory_dir.rglob("*"), reverse=True):
                 try:
-                    f.unlink()
+                    if f.is_file() or f.is_symlink():
+                        f.unlink()
+                    elif f.is_dir():
+                        f.rmdir()
                 except Exception:
                     pass
         index_path = Path(getattr(_cb, "MEMORY_INDEX_PATH", "") or (workspace_dir / ".memory_index.sqlite"))
-        if index_path.exists():
-            index_path.unlink()
+        for p in (index_path, Path(str(index_path) + "-wal"), Path(str(index_path) + "-shm")):
+            if p.exists():
+                p.unlink()
         if hasattr(_cb, "_MEMORY_FLUSH_CURSOR_TURNS"):
             _cb._MEMORY_FLUSH_CURSOR_TURNS = 0
+        return ""
+    except Exception as e:
+        return str(e)
+
+
+def _clear_current_bot_snap_artifacts() -> str:
+    """Clear per-bot /snap artifacts that may carry context across turns."""
+    try:
+        story_path = CHAT_LOG_DIR / "story.md"
+        snap_state_path = CHAT_LOG_DIR / "snap_state.json"
+        snap_character_design_path = CHAT_LOG_DIR / "snap_character_design.txt"
+
+        for p in (story_path, snap_state_path, snap_character_design_path):
+            if not p:
+                continue
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+            except Exception:
+                pass
         return ""
     except Exception as e:
         return str(e)
@@ -914,15 +1489,120 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = get_state(chat_id)
     state["history"] = []
     state["character_prompt"] = DEFAULT_PERSONA
+    state["last_snap_entry_count"] = None
+    if IS_BOT3:
+        state["story_state"] = _default_story_state()
+    if IS_BOT4:
+        state["bot4_mode"] = "idle"
+        state["bot4_raw_note"] = ""
+        state["bot4_draft_note"] = ""
     _save_states()
 
-    err = await asyncio.to_thread(_clear_global_memory)
-    if err:
-        await send_text_chunked(context.bot, chat_id, f"对话历史已清空。长期记忆清除时出错：{err}")
-        _log(f"/clear completed with clear failure for chat {chat_id}: {err}")
+    mem_err = await asyncio.to_thread(_clear_global_memory)
+    story_err = await asyncio.to_thread(_clear_current_bot_snap_artifacts)
+
+    if mem_err or story_err:
+        problems = "；".join(x for x in (mem_err, story_err) if x)
+        await send_text_chunked(context.bot, chat_id, f"对话历史已清空。长期记忆清除时出错：{problems}")
+        _log(f"/clear completed with clear failure for chat {chat_id}: {problems}")
     else:
         _log(f"/clear completed for chat {chat_id}")
-        await send_text_chunked(context.bot, chat_id, "已清空本对话历史与长期记忆。")
+        await send_text_chunked(context.bot, chat_id, "已清空本对话历史、长期记忆与剧情上下文。")
+
+
+async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not IS_BOT4:
+        await update.message.reply_text("This command is only available in bot_4.")
+        return
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    draft = (state.get("bot4_draft_note") or "").strip()
+    if not draft:
+        await send_text_chunked(context.bot, chat_id, "当前没有待确认的草稿。请先发语音。")
+        return
+    success, detail = await asyncio.to_thread(_persist_note_to_memory, draft)
+    if not success:
+        await send_text_chunked(context.bot, chat_id, f"保存失败：{detail}")
+        return
+    _reset_bot4_pending(state)
+    _save_states()
+    state["history"] = state.get("history", [])
+    _append_conversation_log(state.get("character_prompt", ""), "[save_note]", f"已保存语音草稿：{draft}")
+    await send_text_chunked(context.bot, chat_id, f"已保存到向量数据库：{detail}\n你可继续发送下一条语音，或直接提问（仅基于已保存笔记回答）。")
+
+
+async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not IS_BOT4:
+        await update.message.reply_text("Voice messages are only enabled for bot_4.")
+        return
+    if not update.message or not update.message.voice:
+        return
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    await context.bot.send_chat_action(chat_id, "typing")
+    tmp_path = None
+    try:
+        tg_file = await context.bot.get_file(update.message.voice.file_id)
+        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
+            tmp_path = tmp.name
+        await tg_file.download_to_drive(custom_path=tmp_path)
+        transcript, err = await asyncio.to_thread(_transcribe_voice_to_text, tmp_path)
+        if err:
+            await send_text_chunked(context.bot, chat_id, err)
+            return
+        rewritten, rewrite_err = await asyncio.to_thread(_rewrite_note_with_lm, transcript)
+        if rewrite_err:
+            _log(f"bot4 rewrite warning for chat {chat_id}: {rewrite_err}")
+            rewritten = rewritten or transcript
+        state["bot4_mode"] = BOT4_PENDING_MODE
+        state["bot4_raw_note"] = transcript
+        state["bot4_draft_note"] = rewritten
+        _save_states()
+        if rewrite_err:
+            await send_text_chunked(context.bot, chat_id, "语音转写完成，但改写失败，先按原文显示：\n\n" + transcript)
+        else:
+            msg = (
+                "我先帮你重写了一版：\n\n"
+                f"{rewritten}\n\n"
+                "如果满意请回 /r；如果要继续调整，直接回复你的修改要求。"
+            )
+            await send_text_chunked(context.bot, chat_id, msg)
+    except Exception as e:
+        _log(f"handle_voice_message failed: {e!r}")
+        await send_text_chunked(context.bot, chat_id, "处理语音消息失败，请稍后再试。")
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+async def _handle_bot4_text_query(update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict, user_msg: str):
+    if state.get("bot4_mode") == BOT4_PENDING_MODE:
+        revised, err = await asyncio.to_thread(_rewrite_note_with_lm, state.get("bot4_draft_note", ""), instruction=user_msg)
+        if err:
+            _log(f"bot4 refine warning for chat {update.effective_chat.id}: {err}")
+        state["bot4_draft_note"] = revised
+        await send_text_chunked(
+            context.bot,
+            update.effective_chat.id,
+            "已按你的要求更新：\n\n"
+            f"{revised}\n\n"
+            "如果满意请回 /r；如需进一步修改继续发你的要求。",
+        )
+        _save_states()
+        return True
+
+    answer, err = await asyncio.to_thread(_answer_from_memory_only, user_msg, xai_key=(os.environ.get("XAI_API_KEY") or "").strip())
+    if err:
+        _log(f"bot4 memory-only answer warning for chat {update.effective_chat.id}: {err}")
+    state["history"] = list(state.get("history", []))
+    state["history"].append((user_msg, answer))
+    _append_conversation_log(state.get("character_prompt", ""), user_msg, answer)
+    _save_states()
+    await send_text_chunked(context.bot, update.effective_chat.id, answer)
+    return True
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -936,6 +1616,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     use_vector = os.environ.get("MEMORY_SEARCH_ENABLED", "").strip().lower() in ("1", "true", "yes")
     enable_skill_exec = os.environ.get("SKILL_EXEC_ENABLED", "").strip().lower() in ("1", "true", "yes")
+
+    if IS_BOT4 and await _handle_bot4_text_query(update, context, state, user_msg):
+        return
 
     if enable_skill_exec and _is_news_summary_intent(user_msg):
         executable = _cb.get_executable_skills()
@@ -999,6 +1682,35 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    if enable_skill_exec and _is_web_search_intent(user_msg):
+        executable = _cb.get_executable_skills()
+        if "Web Search" in executable:
+            query = _extract_web_search_query(user_msg)
+            if not query:
+                await send_text_chunked(
+                    context.bot,
+                    chat_id,
+                    "I can run this in background. Please share a topic to search, for example: 'web search AI agent investing'.",
+                )
+                return
+            ack = (
+                f"Got it. I started a background web search: {query}. "
+                "You can keep chatting; I will send the report when it is ready."
+            )
+            state["history"] = list(state["history"]) + [(user_msg, ack)]
+            _append_conversation_log(state["character_prompt"], user_msg, ack)
+            _save_states()
+            await send_text_chunked(context.bot, chat_id, ack)
+            asyncio.create_task(
+                _run_web_search_and_send(
+                    context.bot,
+                    chat_id,
+                    state["character_prompt"] or "",
+                    query,
+                )
+            )
+            return
+
     if enable_skill_exec and _is_company_research_intent(user_msg):
         executable = _cb.get_executable_skills()
         if "Company Research" in executable:
@@ -1025,9 +1737,30 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     full_reply = ""
     history_for_state = list(state["history"])
+    call_character_prompt = state["character_prompt"]
+    bot3_action_notes: list[str] = []
+    bot3_progress_text: str | None = None
+
+    if IS_BOT3 and BOT3_PROACTIVE_ENABLED:
+        story_state = _sanitize_story_state(state.get("story_state"))
+        story_state_before = dict(story_state)
+        story_state["turn_count"] = int(story_state.get("turn_count", 0)) + 1
+        actions = _bot3_plan_actions(
+            story_state=story_state,
+            user_text=user_msg,
+            history=state["history"],
+            scenes=BOT3_SCENES,
+            move_keywords=BOT3_MOVE_KEYWORDS,
+            chat_backend="grok",
+            xai_api_key=os.environ.get("XAI_API_KEY", ""),
+        )
+        bot3_action_notes = _bot3_execute_actions(story_state, actions)
+        bot3_progress_text = _bot3_progress_header(actions, story_state_before, story_state)
+        state["story_state"] = story_state
+        call_character_prompt = (state["character_prompt"] or "") + "\n\n" + _bot3_runtime_prompt(story_state)
 
     for h, _m, _s, wav_path in stream_chat(
-        state["character_prompt"],
+        call_character_prompt,
         state["history"],
         user_msg,
         enable_tts=False,
@@ -1046,6 +1779,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 full_reply = last_asst or ""
                 history_for_state = [(u, a) for u, a in pairs]
 
+    if bot3_action_notes:
+        action_prefix = " ".join(bot3_action_notes).strip()
+        full_reply = (f"{action_prefix}\n\n{full_reply}").strip() if full_reply else action_prefix
+        if history_for_state:
+            last_user, _last_asst = history_for_state[-1]
+            history_for_state[-1] = (last_user, full_reply)
+
+    if bot3_progress_text and BOT3_PROGRESS_HEADER_ENABLED:
+        if full_reply:
+            full_reply = f"{bot3_progress_text}\n\n{full_reply}"
+        else:
+            full_reply = bot3_progress_text
+
     state["history"] = history_for_state
     _append_conversation_log(state["character_prompt"], user_msg, full_reply)
     _save_states()
@@ -1063,8 +1809,12 @@ def main():
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("snap", cmd_snap))
+    if not IS_BOT4:
+        app.add_handler(CommandHandler("snap", cmd_snap))
     app.add_handler(CommandHandler("clear", cmd_clear))
+    if IS_BOT4:
+        app.add_handler(CommandHandler("r", cmd_confirm))
+        app.add_handler(MessageHandler(filters.VOICE, handle_voice_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(on_error)
 

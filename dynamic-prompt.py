@@ -102,6 +102,12 @@ def _extract_api_error_message(exc: requests.RequestException, default: str) -> 
     return f"[{status_str}] 无错误详情，请查看 .cursor/debug.log 中 hypothesisId=grok_err 的条目。"
 
 
+def _allow_lan_fallback() -> bool:
+    """Return False to force Grok-only mode for /snap and fallback-sensitive flows."""
+    raw = (os.environ.get("SNAP_DISABLE_LAN_FALLBACK") or "").strip().lower()
+    return raw not in {"1", "true", "yes", "on", "enabled"}
+
+
 def _chat_with_fallback(
     messages: list[dict],
     chat_backend: str = "lan",
@@ -117,17 +123,19 @@ def _chat_with_fallback(
     """
     requested_backend = (chat_backend or "lan").strip().lower()
     backends = [requested_backend]
-    if requested_backend == "grok":
+    if requested_backend == "grok" and _allow_lan_fallback():
         backends.append("lan")
 
     last_error = "Chat backend unavailable."
+    backend_errors: dict[str, str] = {}
     for backend in backends:
         url, headers = _get_chat_config(backend, xai_api_key)
         is_grok = backend == "grok"
         if is_grok:
             if not (headers.get("Authorization") or "").replace("Bearer ", "").strip():
                 last_error = "Grok AI 需要设置 XAI_API_KEY（.env 或环境变量）。"
-                if len(backends) > 1:
+                backend_errors["grok"] = last_error
+                if len(backends) > 1 and _allow_lan_fallback():
                     continue
                 return "", last_error
             payload = {
@@ -159,17 +167,25 @@ def _chat_with_fallback(
                     exc,
                     "Grok 请求失败，详见 .cursor/debug.log 中 hypothesisId=grok_err。",
                 )
+                backend_errors["grok"] = last_error
             else:
                 last_error = "Could not reach MLX server. Is it running on port 8000?"
+                backend_errors["lan"] = last_error
             last_error = f"{backend.upper()} 后端失败：{last_error}"
-            if not (is_grok and len(backends) > 1):
+            if not (is_grok and len(backends) > 1 and _allow_lan_fallback()):
                 return "", last_error
         except Exception as exc:
             last_error = f"{backend.upper()} 后端返回了无效内容：{exc}"
-            if not (is_grok and len(backends) > 1):
+            backend_errors[backend] = last_error
+            if not (is_grok and len(backends) > 1 and _allow_lan_fallback()):
                 return "", last_error
 
-    if requested_backend == "grok" and last_error:
+    if requested_backend == "grok" and len(backends) > 1 and _allow_lan_fallback() and last_error:
+        detail = "；".join(
+            f"{backend.upper()} 后端：{msg}" for backend, msg in backend_errors.items()
+        )
+        if detail:
+            return "", f"已尝试 Grok/LAN 均失败：{detail}"
         return "", f"已尝试 Grok/LAN 均失败：{last_error}"
     return "", last_error
 
@@ -599,8 +615,105 @@ def _strip_numbered_prefix(line: str) -> str:
     return line
 
 
+def _extract_character_nationality(character_prompt: str) -> str:
+    """Extract a best-effort nationality clue from persona text."""
+    text = (character_prompt or "").strip()
+    if not text:
+        return ""
+    lower = text.lower()
+
+    # Prefer explicit tags first.
+    m = re.search(r"国籍[:：]\s*([^\n，,。；;·、]+)", text)
+    if m:
+        return m.group(1).strip()
+
+    m = re.search(r"(?:nationality|origin|ethnicity)[:：]\s*([A-Za-z\s]+)", lower)
+    if m:
+        return m.group(1).strip().strip(". ").title()
+
+    # Then infer from explicit country/people words.
+    if re.search(r"中国|中文|汉语|中国人|华人|中式|中国风", text):
+        return "Chinese"
+    if re.search(r"日本|日文|日语|日本人|和风|日本风", text):
+        return "Japanese"
+    if re.search(r"美国|美国人|美式|美语|英文|英语国家|英语系", text):
+        return "American"
+    if re.search(r"英国|英式|英国人|英伦|英式英语|英国风", text):
+        return "British"
+    if re.search(r"法国|法语|法文|法国人|法式", text):
+        return "French"
+    if re.search(r"德国|德语|德文|德国人|德式", text):
+        return "German"
+    if re.search(r"韩|韩国|韩语|韩国人|韩式", text):
+        return "Korean"
+    if re.search(r"俄|俄罗斯|俄语|俄罗斯人|俄式", text):
+        return "Russian"
+    if re.search(r"西班牙|西班牙语|西语|墨西哥|阿根廷|哥伦比亚|智利", text):
+        return "Spanish"
+    if re.search(r"意大利|意大利语|意文|罗马尼亚", text):
+        return "Italian"
+    if re.search(r"葡萄牙|葡萄牙语|巴西|欧葡", text):
+        return "Portuguese"
+
+    if re.search(r"language\s*[:：]\s*(english|american|british|chinese|japanese|korean|russian|french|german|spanish|italian|korean)", lower):
+        langs = {
+            "english": "American",
+            "american": "American",
+            "british": "British",
+            "chinese": "Chinese",
+            "japanese": "Japanese",
+            "korean": "Korean",
+            "russian": "Russian",
+            "french": "French",
+            "german": "German",
+            "spanish": "Spanish",
+            "italian": "Italian",
+        }
+        for key, value in langs.items():
+            if key in lower:
+                return value
+
+    if re.search(r"speaks?\s+chinese|chinese\s+speaker|中文|说中文|会说中文|说日语|speaks?\s+japanese|speak[s]?\\s+japanese|说英语|speak[s]?\\s+english|英语", lower):
+        if re.search(r"中文|说中文|会说中文|chinese", lower):
+            return "Chinese"
+        if re.search(r"日语|说日语|japanese", lower):
+            return "Japanese"
+        return "American"
+
+    if re.search(r"[\u4e00-\u9fff]{2,}", text) and not re.search(r"[\u3040-\u30ff]|[\uac00-\ud7af]|[\u0400-\u04ff]", text):
+        return "Chinese"
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "Japanese"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "Korean"
+    if re.search(r"[\u0400-\u04ff]", text):
+        return "Russian"
+
+    if re.search(r"([A-Za-z]+\s+さん|[\u3040-\u30ff].{0,10}さん|[A-Za-z]+\-chan|ちゃん|ちゃんと)", text):
+        return "Japanese"
+    if re.search(r"[A-Za-z]+\s*씨|[A-Za-z]+\s*님|[가-힣]{2,}", text):
+        return "Korean"
+    return ""
+
+
+def _build_nationality_hint(character_prompt: str) -> tuple[str, str]:
+    """Return (nationality label, injected constraint text)."""
+    nationality = _extract_character_nationality(character_prompt)
+    if not nationality:
+        return "", ""
+    return nationality, (
+        "\n\n[PERSONA nationality context]\n"
+        f"- Determine the image prompt using this persona nationality: {nationality}.\n"
+        "The character appearance and styling should match this nationality in a natural way.\n"
+    )
+
+
 def _story_to_three_image_prompts(
-    story: str, chat_backend: str = "lan", xai_api_key: str = "", saved_character_design: str = ""
+    story: str,
+    chat_backend: str = "lan",
+    xai_api_key: str = "",
+    saved_character_design: str = "",
+    character_prompt: str = "",
 ) -> tuple[list[str], str, str]:
     """
     Ask chat API for N illustration prompts and the character design to use.
@@ -610,13 +723,20 @@ def _story_to_three_image_prompts(
     """
     if not (story or "").strip():
         return ([], "", "故事内容为空，无法生成插图提示词。")
+    _, nationality_context = _build_nationality_hint(character_prompt)
     has_saved = bool((saved_character_design or "").strip())
     if has_saved:
         system = SNAP_THREE_ILLUST_SYSTEM_THREE_LINES
-        user = f"Character design (use exactly this for all characters, same figure and appearance):\n\n{saved_character_design.strip()}\n\nStory:\n\n{(story or '').strip()}"
+        story_section = f"Story:\n\n{(story or '').strip()}" if (story or "").strip() else ""
+        user = (
+            f"Character design (use exactly this for all characters, same figure and appearance):\n\n"
+            f"{saved_character_design.strip()}\n\n"
+            f"{story_section}"
+            f"{nationality_context}"
+        )
     else:
         system = SNAP_THREE_ILLUST_SYSTEM_FOUR_LINES
-        user = "Story:\n\n" + (story or "").strip()
+        user = ("Story:\n\n" + (story or "").strip()) + nationality_context
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     try:
         text, err = _chat_with_fallback(
@@ -1038,6 +1158,7 @@ def run_snap(
         chat_backend,
         xai_api_key,
         saved_character_design=saved_design,
+        character_prompt=character_prompt,
     )
     if prompts_err:
         yield (

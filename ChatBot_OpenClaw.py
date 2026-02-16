@@ -52,6 +52,17 @@ _dlog(
 )
 # #endregion
 
+
+def _resolve_chat_log_dir() -> Path:
+    """Use per-bot chat log directory when CHATBOT_WORKSPACE is set."""
+    workspace_env = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
+    if workspace_env:
+        bot_id = Path(workspace_env).name.strip()
+        if bot_id:
+            return _SCRIPT_DIR / "chat_logs" / bot_id
+    return _SCRIPT_DIR / "chat_logs"
+
+
 import base64
 import queue
 import re
@@ -162,7 +173,7 @@ LAN_TTS_MAX_SEGMENT_CHARS = 800   # 单段上限，减少切碎
 LAN_TTS_SENTENCE_MAX_CHARS = 400  # 无句末时截断长度
 
 # --- Conversation log (for 调整方向 analysis) ---
-CHAT_LOG_DIR = _SCRIPT_DIR / "chat_logs"
+CHAT_LOG_DIR = _resolve_chat_log_dir()
 CONVERSATIONS_LOG = CHAT_LOG_DIR / "conversations.jsonl"
 CONVERSATION_PROMPT_TRUNCATE = 2000  # max chars of character_prompt to store per turn
 ANALYSIS_SYSTEM_PROMPT = (

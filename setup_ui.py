@@ -27,6 +27,8 @@ SHARED_ENV_KEYS = (
     "DASHSCOPE_API_KEY",
     "SKILL_EXEC_ENABLED",
     "MEMORY_SEARCH_ENABLED",
+    "SNAP_CHAT_BACKEND",
+    "SNAP_DISABLE_LAN_FALLBACK",
 )
 
 GROK_MODEL_CHOICES = (
@@ -119,6 +121,13 @@ def get_agent_list_for_display() -> list[list]:
     return rows
 
 
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    return text in {"1", "true", "yes", "on", "y"}
+
+
 def ensure_workspace_and_persona_dirs(agent_id: str) -> tuple[Path, Path]:
     """Create workspace/<id>/memory, workspace/<id>/MEMORY.md, personas/<id>. Return (workspace_dir, personas_dir)."""
     ws_dir = _SCRIPT_DIR / "workspace" / agent_id
@@ -139,6 +148,7 @@ def save_agent(
     persona_text: str,
     persona_filename: str,
     grok_chat_model: str,
+    bot3_progress_header: bool,
 ) -> str:
     """Validate, create dirs, write persona file, update config. Return success or error message."""
     name = (name or "").strip()
@@ -170,6 +180,7 @@ def save_agent(
         "persona_text": (persona_text or "").strip(),
         "persona_filename": persona_filename,
         "workspace": f"workspace/{slot_id}",
+        "bot3_progress_header": _as_bool(bot3_progress_header),
     }
     if existing_idx is not None:
         agents[existing_idx] = agent
@@ -190,13 +201,13 @@ def run_agent(agent_id: str) -> str:
     return f"Wrote {env_file.name}\n\nRun in terminal:\n```\n{cmd}\n```"
 
 
-def load_agent_into_form(agent_id: str) -> tuple[str, str, str, str, str, str]:
-    """Return (slot_id, name, token_masked_or_empty, persona_text, persona_filename, grok_chat_model) for form."""
+def load_agent_into_form(agent_id: str) -> tuple[str, str, str, str, str, str, bool]:
+    """Return (slot_id, name, token_masked_or_empty, persona_text, persona_filename, grok_chat_model, bot3_progress_header) for form."""
     if not agent_id or agent_id == "Add new":
-        return ("bot_1", "", "", "You are a helpful assistant.", "persona.txt", DEFAULT_GROK_CHAT_MODEL)
+        return ("bot_1", "", "", "You are a helpful assistant.", "persona.txt", DEFAULT_GROK_CHAT_MODEL, False)
     agent = get_agent_by_id(agent_id)
     if not agent:
-        return (agent_id, "", "", "You are a helpful assistant.", "persona.txt", DEFAULT_GROK_CHAT_MODEL)
+        return (agent_id, "", "", "You are a helpful assistant.", "persona.txt", DEFAULT_GROK_CHAT_MODEL, False)
     token = agent.get("telegram_bot_token") or ""
     return (
         agent.get("id", agent_id),
@@ -205,6 +216,7 @@ def load_agent_into_form(agent_id: str) -> tuple[str, str, str, str, str, str]:
         agent.get("persona_text", ""),
         agent.get("persona_filename", "persona.txt"),
         (agent.get("grok_chat_model") or DEFAULT_GROK_CHAT_MODEL),
+        _as_bool(agent.get("bot3_progress_header", False)),
     )
 
 
@@ -228,6 +240,8 @@ def _write_env_for_agent(agent_id: str) -> Path | None:
         fallback_model = (os.environ.get("GROK_CHAT_MODEL") or "").strip()
         if fallback_model:
             env_lines.append(f"GROK_CHAT_MODEL={fallback_model}")
+    bot3_progress_header = _as_bool(agent.get("bot3_progress_header", False))
+    env_lines.append(f"BOT3_PROGRESS_HEADER={'1' if bot3_progress_header else '0'}")
     persona_path = f"personas/{agent_id}/{agent.get('persona_filename', 'persona.txt')}"
     env_lines.append(f"TELEGRAM_PERSONA_FILE={persona_path}")
     env_file = _SCRIPT_DIR / f".env.{agent_id}"
@@ -443,14 +457,27 @@ def build_ui():
                     allow_custom_value=True,
                     interactive=True,
                 )
+                form_bot3_progress_header = gr.Checkbox(
+                    label="Enable bot3 progress header",
+                    value=False,
+                    info="Prefix bot3 replies with whether plot advanced this turn.",
+                )
                 save_btn = gr.Button("Save agent", variant="primary")
                 save_status = gr.Markdown("")
 
                 def load_form(slot_choice):
                     return load_agent_into_form(slot_choice)
 
-                def on_save(slot, name, token, persona, persona_filename, grok_model):
-                    return save_agent(slot, name, token, persona, persona_filename, grok_model or DEFAULT_GROK_CHAT_MODEL)
+                def on_save(slot, name, token, persona, persona_filename, grok_model, bot3_progress_header):
+                    return save_agent(
+                        slot,
+                        name,
+                        token,
+                        persona,
+                        persona_filename,
+                        grok_model or DEFAULT_GROK_CHAT_MODEL,
+                        bot3_progress_header,
+                    )
 
                 def persona_file_upload(file):
                     if file is None:
@@ -471,17 +498,17 @@ def build_ui():
                 slot_dropdown.change(
                     fn=load_form,
                     inputs=[slot_dropdown],
-                    outputs=[form_slot, form_name, form_token, form_persona, form_persona_filename, form_grok_model],
+                    outputs=[form_slot, form_name, form_token, form_persona, form_persona_filename, form_grok_model, form_bot3_progress_header],
                 )
                 edit_btn.click(
                     fn=load_form,
                     inputs=[slot_dropdown],
-                    outputs=[form_slot, form_name, form_token, form_persona, form_persona_filename, form_grok_model],
+                    outputs=[form_slot, form_name, form_token, form_persona, form_persona_filename, form_grok_model, form_bot3_progress_header],
                 )
                 form_persona_file.upload(fn=persona_file_upload, inputs=[form_persona_file], outputs=[form_persona])
                 save_btn.click(
                     fn=on_save,
-                    inputs=[form_slot, form_name, form_token, form_persona, form_persona_filename, form_grok_model],
+                    inputs=[form_slot, form_name, form_token, form_persona, form_persona_filename, form_grok_model, form_bot3_progress_header],
                     outputs=[save_status],
                 )
                 save_btn.click(fn=refresh_ui, outputs=all_outputs)
