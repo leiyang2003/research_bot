@@ -14,6 +14,10 @@ services:
         value: personas/bot_1/persona.txt
       - key: XAI_API_KEY
         value: REPLACE_WITH_XAI_API_KEY
+      - key: OPENAI_API_KEY
+        value: REPLACE_WITH_OPENAI_API_KEY
+      - key: GROK_API_KEY
+        value: REPLACE_WITH_GROK_API_KEY
 
   - type: worker
     name: telegram-bot-2
@@ -30,6 +34,10 @@ services:
         value: personas/bot_2/persona.txt
       - key: XAI_API_KEY
         value: REPLACE_WITH_XAI_API_KEY
+      - key: OPENAI_API_KEY
+        value: REPLACE_WITH_OPENAI_API_KEY
+      - key: GROK_API_KEY
+        value: REPLACE_WITH_GROK_API_KEY
 
   - type: worker
     name: telegram-bot-3
@@ -46,6 +54,10 @@ services:
         value: personas/bot_3/persona.txt
       - key: XAI_API_KEY
         value: REPLACE_WITH_XAI_API_KEY
+      - key: OPENAI_API_KEY
+        value: REPLACE_WITH_OPENAI_API_KEY
+      - key: GROK_API_KEY
+        value: REPLACE_WITH_GROK_API_KEY
 
   - type: worker
     name: telegram-bot-4
@@ -62,3 +74,7 @@ services:
         value: personas/bot_4/persona.txt
       - key: XAI_API_KEY
         value: REPLACE_WITH_XAI_API_KEY
+      - key: OPENAI_API_KEY
+        value: REPLACE_WITH_OPENAI_API_KEY
+      - key: GROK_API_KEY
+        value: REPLACE_WITH_GROK_API_KEY
