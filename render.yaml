@@ -7,17 +7,13 @@ services:
     startCommand: python telegram_agent_runner.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
-        fromEnv: TELEGRAM_BOT_1_TOKEN
+        value: REPLACE_WITH_TELEGRAM_BOT_1_TOKEN
       - key: CHATBOT_WORKSPACE
         value: workspace/bot_1
       - key: TELEGRAM_PERSONA_FILE
         value: personas/bot_1/persona.txt
       - key: XAI_API_KEY
-        fromEnv: XAI_API_KEY
-      - key: OPENAI_API_KEY
-        fromEnv: OPENAI_API_KEY
-      - key: GROK_API_KEY
-        fromEnv: GROK_API_KEY
+        value: REPLACE_WITH_XAI_API_KEY
 
   - type: worker
     name: telegram-bot-2
@@ -27,17 +23,13 @@ services:
     startCommand: python telegram_agent_runner.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
-        fromEnv: TELEGRAM_BOT_2_TOKEN
+        value: REPLACE_WITH_TELEGRAM_BOT_2_TOKEN
       - key: CHATBOT_WORKSPACE
         value: workspace/bot_2
       - key: TELEGRAM_PERSONA_FILE
         value: personas/bot_2/persona.txt
       - key: XAI_API_KEY
-        fromEnv: XAI_API_KEY
-      - key: OPENAI_API_KEY
-        fromEnv: OPENAI_API_KEY
-      - key: GROK_API_KEY
-        fromEnv: GROK_API_KEY
+        value: REPLACE_WITH_XAI_API_KEY
 
   - type: worker
     name: telegram-bot-3
@@ -47,17 +39,13 @@ services:
     startCommand: python telegram_agent_runner.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
-        fromEnv: TELEGRAM_BOT_3_TOKEN
+        value: REPLACE_WITH_TELEGRAM_BOT_3_TOKEN
       - key: CHATBOT_WORKSPACE
         value: workspace/bot_3
       - key: TELEGRAM_PERSONA_FILE
         value: personas/bot_3/persona.txt
       - key: XAI_API_KEY
-        fromEnv: XAI_API_KEY
-      - key: OPENAI_API_KEY
-        fromEnv: OPENAI_API_KEY
-      - key: GROK_API_KEY
-        fromEnv: GROK_API_KEY
+        value: REPLACE_WITH_XAI_API_KEY
 
   - type: worker
     name: telegram-bot-4
@@ -67,14 +55,10 @@ services:
     startCommand: python telegram_agent_runner.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
-        fromEnv: TELEGRAM_BOT_4_TOKEN
+        value: REPLACE_WITH_TELEGRAM_BOT_4_TOKEN
       - key: CHATBOT_WORKSPACE
         value: workspace/bot_4
       - key: TELEGRAM_PERSONA_FILE
         value: personas/bot_4/persona.txt
       - key: XAI_API_KEY
-        fromEnv: XAI_API_KEY
-      - key: OPENAI_API_KEY
-        fromEnv: OPENAI_API_KEY
-      - key: GROK_API_KEY
-        fromEnv: GROK_API_KEY
+        value: REPLACE_WITH_XAI_API_KEY
