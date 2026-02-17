@@ -1947,7 +1947,7 @@ def _now_portrait_prompt(character_prompt: str, last_2_rounds: list[tuple[str, s
         "- Depict the character in a scene/moment inspired by the recent conversation.\n"
         "- Elegant and stylish fabric details (silk, satin, soft drape), consistent with persona.\n"
         "- Atmosphere and background should match persona themes and conversation context.\n"
-        "Return a single line with only the prompt."
+        "Return a very detailed prompt."
     )
     rounds_text = ""
     for i, (u, a) in enumerate(last_2_rounds, 1):
