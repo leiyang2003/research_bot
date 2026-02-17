@@ -38,9 +38,28 @@ if load_dotenv is not None:
     except Exception:
         pass
 
-DEFAULT_OUTPUT_DIR = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "reports", "web_search")
-)
+def _resolve_default_output_dir(feature_dir: str) -> str:
+    explicit_root = (os.environ.get("REPORTS_ROOT") or "").strip()
+    if explicit_root:
+        return os.path.normpath(os.path.join(os.path.expanduser(explicit_root), feature_dir))
+
+    workspace = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
+    if workspace:
+        base_dir = Path(workspace)
+    else:
+        base_dir = Path(os.path.dirname(os.path.abspath(__file__))).resolve().parents[2]
+
+    reports_root = base_dir / "reports"
+    if reports_root.is_dir():
+        return os.path.normpath(str(reports_root / feature_dir))
+    if reports_root.is_symlink():
+        fallback_root = base_dir / "runtime_reports"
+        return os.path.normpath(str(fallback_root / feature_dir))
+
+    return os.path.normpath(str(reports_root / feature_dir))
+
+
+DEFAULT_OUTPUT_DIR = _resolve_default_output_dir("web_search")
 XAI_CHAT_URL = "https://api.x.ai/v1/chat/completions"
 REQUEST_TIMEOUT_SECONDS = 12
 LLM_TIMEOUT_SECONDS = 120

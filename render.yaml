@@ -18,6 +18,8 @@ services:
         value: REPLACE_WITH_OPENAI_API_KEY
       - key: GROK_API_KEY
         value: REPLACE_WITH_GROK_API_KEY
+      - key: REPORT_EXPORT_GIT_ENABLED
+        value: "0"
 
   - type: worker
     name: telegram-bot-2
@@ -38,6 +40,8 @@ services:
         value: REPLACE_WITH_OPENAI_API_KEY
       - key: GROK_API_KEY
         value: REPLACE_WITH_GROK_API_KEY
+      - key: REPORT_EXPORT_GIT_ENABLED
+        value: "0"
 
   - type: worker
     name: telegram-bot-3
@@ -58,6 +62,8 @@ services:
         value: REPLACE_WITH_OPENAI_API_KEY
       - key: GROK_API_KEY
         value: REPLACE_WITH_GROK_API_KEY
+      - key: REPORT_EXPORT_GIT_ENABLED
+        value: "0"
 
   - type: worker
     name: telegram-bot-4
@@ -78,3 +84,5 @@ services:
         value: REPLACE_WITH_OPENAI_API_KEY
       - key: GROK_API_KEY
         value: REPLACE_WITH_GROK_API_KEY
+      - key: REPORT_EXPORT_GIT_ENABLED
+        value: "0"

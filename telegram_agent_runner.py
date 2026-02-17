@@ -542,6 +542,29 @@ async def send_text_chunked(bot, chat_id: int, text: str) -> None:
             return
 
 
+async def send_report_file(bot, chat_id: int, report_path: str, caption: str = "") -> None:
+    if not report_path or not os.path.isfile(report_path):
+        return
+
+    clean_caption = (caption or "").strip()
+    if len(clean_caption) > TELEGRAM_MAX_CAPTION_LENGTH:
+        clean_caption = clean_caption[:TELEGRAM_MAX_CAPTION_LENGTH]
+
+    try:
+        with open(report_path, "rb") as f:
+            await asyncio.wait_for(
+                bot.send_document(
+                    chat_id=chat_id,
+                    document=f,
+                    filename=os.path.basename(report_path),
+                    caption=clean_caption,
+                ),
+                timeout=TELEGRAM_SEND_TIMEOUT_SEC,
+            )
+    except Exception as e:  # noqa: BLE001
+        _log(f"send_report_file failed for chat {chat_id}: {e}")
+
+
 def get_state(chat_id: int):
     if chat_id not in user_states:
         user_states[chat_id] = {
@@ -1008,12 +1031,44 @@ def _extract_report_and_path(skill_output: str) -> tuple[str, str]:
     return _extract_skill_report_and_path(output, "company_research")
 
 
-async def _run_company_research_and_send(bot, chat_id: int, character_prompt: str, company: str, depth: str) -> None:
+def _resolve_skill_output_dir(feature_dir: str) -> str:
+    explicit_root = (os.environ.get("REPORTS_ROOT") or "").strip()
+    if explicit_root:
+        return os.path.normpath(os.path.join(os.path.expanduser(explicit_root), feature_dir))
+
+    workspace = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
+    if workspace:
+        base_dir = Path(workspace)
+    else:
+        workspace_dir = getattr(_cb, "WORKSPACE_DIR", None)
+        base_dir = Path(workspace_dir) if workspace_dir else Path(".")
+
+    reports_root = base_dir / "reports"
+    if reports_root.is_dir():
+        return os.path.normpath(str(reports_root / feature_dir))
+    if reports_root.is_symlink():
+        fallback_root = base_dir / "runtime_reports"
+        return os.path.normpath(str(fallback_root / feature_dir))
+
+    return os.path.normpath(str(reports_root / feature_dir))
+
+
+async def _run_company_research_and_send(
+    bot,
+    chat_id: int,
+    character_prompt: str,
+    company: str,
+    depth: str,
+    output_dir: str | None = None,
+) -> None:
     timeout = int(os.environ.get("SKILL_EXEC_TIMEOUT", "900"))
+    args = {"company": company, "depth": depth}
+    if output_dir:
+        args["output"] = output_dir
     output = await asyncio.to_thread(
         _cb.execute_skill_script,
         "Company Research",
-        {"company": company, "depth": depth},
+        args,
         timeout,
     )
 
@@ -1030,6 +1085,7 @@ async def _run_company_research_and_send(bot, chat_id: int, character_prompt: st
     done_msg = f"Company report is ready for {company} ({depth})."
     if path:
         done_msg += f"\nSaved to: {path}"
+    await send_report_file(bot, chat_id, path or "", f"Company research: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
 
     if report:
@@ -1073,6 +1129,7 @@ async def _run_public_financial_analysis_and_send(
     done_msg = f"Public financial analysis is ready for {company} ({depth})."
     if path:
         done_msg += f"\nSaved to: {path}"
+    await send_report_file(bot, chat_id, path or "", f"Public financial analysis: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
 
     if report:
@@ -1116,6 +1173,7 @@ async def _run_news_summary_and_send(
     done_msg = f"News summary is ready for {date_token} ({timezone_label})."
     if path:
         done_msg += f"\nSaved to: {path}"
+    await send_report_file(bot, chat_id, path or "", f"News summary: {date_token} ({timezone_label})")
     await send_text_chunked(bot, chat_id, done_msg)
 
     if report:
@@ -1132,10 +1190,11 @@ async def _run_web_search_and_send(
     query: str,
 ) -> None:
     timeout = int(os.environ.get("SKILL_EXEC_TIMEOUT", "900"))
+    output_dir = _resolve_skill_output_dir("web_search")
     output = await asyncio.to_thread(
         _cb.execute_skill_script,
         "Web Search",
-        {"query": query, "output_dir": "/Users/leiyang/Desktop/Coding/telegramBOT/workspace/bot_2/reports/web_search", "max_items": "12"},
+        {"query": query, "output_dir": output_dir, "max_items": "12"},
         timeout,
     )
 
@@ -1152,6 +1211,7 @@ async def _run_web_search_and_send(
     done_msg = f"Web search report is ready: {query}"
     if path:
         done_msg += f"\nSaved to: {path}"
+    await send_report_file(bot, chat_id, path or "", f"Web search: {query}")
     await send_text_chunked(bot, chat_id, done_msg)
 
     if report:
@@ -1660,7 +1720,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "I can run this in background. Please share a public company (ticker or company name).",
                 )
                 return
-            output_dir = "/Users/leiyang/Desktop/Coding/telegramBOT/workspace/bot_2/reports/Financail_analysis"
+            output_dir = _resolve_skill_output_dir("Financail_analysis")
             ack = (
                 f"Got it. I started a background public financial analysis for {company} ({depth}). "
                 "You can keep chatting; I will send the report when it is ready."
@@ -1732,7 +1792,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _append_conversation_log(state["character_prompt"], user_msg, ack)
             _save_states()
             await send_text_chunked(context.bot, chat_id, ack)
-            asyncio.create_task(_run_company_research_and_send(context.bot, chat_id, state["character_prompt"] or "", company, depth))
+            output_dir = _resolve_skill_output_dir("company_research")
+            asyncio.create_task(
+                _run_company_research_and_send(
+                    context.bot,
+                    chat_id,
+                    state["character_prompt"] or "",
+                    company,
+                    depth,
+                    output_dir,
+                )
+            )
             return
 
     full_reply = ""
