@@ -1808,6 +1808,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+def _extract_self_photo_section(text: str) -> str:
+    """Extract the 'self拍照的特点' section from persona text."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    m = re.search(
+        r"(?:【)?self\s*拍照\s*的\s*特点(?:】)?[\s:：]*\s*\n(.*?)(?=\n\s*【|\n\s*核心|\n\s*语言|\n\s*語言|\n\s*性格|\n\s*行为|\n\s*母狗|\n\s*绝对|\Z)",
+        text,
+        re.DOTALL | re.IGNORECASE,
+    )
+    return m.group(1).strip() if m else ""
+
+
 def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai_key: str = "") -> tuple[str, str]:
     if not (character_prompt or "").strip():
         return "", "No character prompt."
@@ -1820,10 +1833,21 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
         "- Atmosphere and background should match persona themes.\n"
         "Return a single line with only the prompt."
     )
-    user = (
-        "Based on the persona, generate a sexy explicit and beautiful self-portrait prompt:\n\n"
-        f"{character_prompt.strip()}\n\n"
-    )
+    self_photo_section = _extract_self_photo_section(character_prompt)
+    persona_part = character_prompt.strip()
+    if self_photo_section:
+        user = (
+            "Based on the persona and persona's \"self拍照的特点\" section, generate a sexy explicit and beautiful self-portrait prompt.\n\n"
+            "Persona:\n"
+            f"{persona_part}\n\n"
+            "Self-photo section (self拍照的特点) — prioritize these style/angle/atmosphere guidelines:\n"
+            f"{self_photo_section}\n\n"
+        )
+    else:
+        user = (
+            "Based on the persona, generate a sexy explicit and beautiful self-portrait prompt:\n\n"
+            f"{persona_part}\n\n"
+        )
     try:
         prompt, err = _dp._chat_with_fallback(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
