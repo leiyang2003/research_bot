@@ -1828,7 +1828,7 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
         "You are an image prompt writer for high-quality character portrait generation.\n"
         "Create one English prompt for xAI Imagine.\n"
         "Requirements:\n"
-        "- One character only, close portrait/self-portrait style.\n"
+        "- One character only, close portrait style.\n"
         "- Elegant and stylish fabric details (silk, satin, soft drape, rich texture), consistent with persona.\n"
         "- Atmosphere and background should match persona themes.\n"
         "Return a single line with only the prompt."
@@ -1915,7 +1915,7 @@ async def cmd_self(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         try:
             with open(path, "rb") as f:
-                caption = "Self portrait (safe style)"
+                caption = "Self portrait"
                 if len(caption) > TELEGRAM_MAX_CAPTION_LENGTH:
                     caption = caption[:TELEGRAM_MAX_CAPTION_LENGTH]
                 await asyncio.wait_for(
