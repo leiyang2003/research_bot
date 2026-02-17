@@ -1821,7 +1821,7 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
         "Return a single line with only the prompt."
     )
     user = (
-        "Based on the persona, generate a safe and beautiful self-portrait prompt:\n\n"
+        "Based on the persona, generate a sexy explicit and beautiful self-portrait prompt:\n\n"
         f"{character_prompt.strip()}\n\n"
     )
     try:
@@ -1858,10 +1858,6 @@ def _generate_self_portrait_image(character_prompt: str) -> tuple[str, str]:
     if err:
         return "", err
 
-    safe_prompt = _dp._rewrite_image_prompt_for_safety(prompt, chat_backend, xai_key)
-    if safe_prompt:
-        prompt = safe_prompt
-
     last_error = ""
     path = None
     for i in range(2):
@@ -1871,22 +1867,6 @@ def _generate_self_portrait_image(character_prompt: str) -> tuple[str, str]:
                 break
         except Exception as exc:
             last_error = str(exc)
-    if path:
-        return path, ""
-
-    try:
-        rewritten = _dp._rewrite_image_prompt_for_safety(prompt, chat_backend, xai_key)
-        if rewritten and rewritten != prompt:
-            prompt = rewritten
-            for i in range(2):
-                try:
-                    path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_self_retry_{i + 1}")
-                    if path:
-                        break
-                except Exception as exc:
-                    last_error = str(exc)
-    except Exception as exc:
-        last_error = str(exc)
     if path:
         return path, ""
     if not last_error:
