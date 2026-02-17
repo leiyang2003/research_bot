@@ -55,7 +55,7 @@ services:
       - key: GROK_API_KEY
         value: REPLACE_WITH_GROK_API_KEY
       - key: REPORT_EXPORT_GIT_ENABLED
-        value: "0"
+        value: "1"
       - key: REPORT_EXPORT_TARGET
         value: s3
       - key: REPORT_EXPORT_S3_BUCKET
