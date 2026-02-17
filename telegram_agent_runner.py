@@ -14,14 +14,17 @@ import sys
 import threading
 import time
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+import smtplib
+from email.message import EmailMessage
 
 _script_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(_script_dir))
 
 import requests
+import email.utils
 from dotenv import load_dotenv
 load_dotenv(_script_dir / ".env")
 
@@ -114,6 +117,243 @@ def _slugify_export_segment(value: str) -> str:
     slug = re.sub(r"-{2,}", "-", slug).strip("-.")
     return slug or "default"
 
+def _safe_int(value: str | None, default: int) -> int:
+    try:
+        return int((value or "").strip())
+    except Exception:
+        return default
+
+
+def _is_time_like(value: str | None) -> tuple[int, int] | None:
+    if not value:
+        return None
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", value or "")
+    if not m:
+        return None
+    hh = _safe_int(m.group(1), 0)
+    mm = _safe_int(m.group(2), 0)
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh, mm
+
+
+def _email_send_enabled() -> bool:
+    return _is_truthy_env(os.environ.get("REPORT_EMAIL_ENABLED", "0"))
+
+
+def _email_targets() -> str:
+    return (os.environ.get("REPORT_EMAIL_TO") or "lei.yang.2003@gmail.com").strip()
+
+
+def _ensure_markdown_report_path(saved_path: str, report_body: str = "") -> str:
+    if not saved_path or not os.path.isfile(saved_path):
+        return ""
+    candidate = Path(saved_path)
+    if candidate.suffix.lower() == ".md":
+        return str(candidate)
+
+    content = report_body.strip()
+    if not content:
+        try:
+            content = candidate.read_text(encoding="utf-8")
+        except Exception:
+            content = ""
+
+    if not content:
+        return str(candidate)
+
+    try:
+        md_candidate = candidate.with_suffix(".md")
+    except Exception:
+        md_candidate = candidate.with_name(f"{candidate.name}.md")
+
+    try:
+        md_candidate.write_text(content, encoding="utf-8")
+        return str(md_candidate)
+    except Exception:
+        _log(f"Failed to create markdown email attachment for {candidate}; sending original file.")
+        return str(candidate)
+
+
+def _is_bot2_email_enabled() -> bool:
+    if _bot_id != "bot_2":
+        return False
+    return _is_truthy_env(os.environ.get("BOT2_REPORT_EMAIL_ENABLED", os.environ.get("REPORT_EMAIL_ENABLED", "0")))
+
+
+def _is_bot4_daily_email_enabled() -> bool:
+    if _bot_id != "bot_4":
+        return False
+    return _is_truthy_env(os.environ.get("BOT4_DAILY_MEMORY_EMAIL_ENABLED", os.environ.get("REPORT_EMAIL_ENABLED", "0")))
+
+
+def _bot4_daily_schedule() -> tuple[int, int]:
+    return _is_time_like(os.environ.get("BOT4_DAILY_MEMORY_EMAIL_TIME", "23:00")) or (23, 0)
+
+
+def _next_run_delay_seconds():
+    hh, mm = _bot4_daily_schedule()
+    now = datetime.now()
+    next_run = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if next_run <= now:
+        next_run = next_run + timedelta(days=1)
+    return max(1, int((next_run - now).total_seconds()))
+
+
+def _build_report_email(subject: str, saved_path: str, recipient: str, extra_body: str = "") -> EmailMessage | None:
+    if not recipient or not saved_path or not os.path.isfile(saved_path):
+        return None
+    smtp_host = (os.environ.get("REPORT_EMAIL_SMTP_HOST") or "").strip()
+    smtp_port = _safe_int(os.environ.get("REPORT_EMAIL_SMTP_PORT"), 587)
+    smtp_user = (os.environ.get("REPORT_EMAIL_SMTP_USER") or "").strip()
+    smtp_pass = (os.environ.get("REPORT_EMAIL_SMTP_PASSWORD") or "").strip()
+    sender = (os.environ.get("REPORT_EMAIL_FROM") or smtp_user or recipient).strip()
+
+    if not smtp_host or not smtp_user or not smtp_pass:
+        _log("Email environment incomplete: REPORT_EMAIL_SMTP_HOST/USER/PASSWORD required.")
+        return None
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    body = extra_body or f"Report file attached: {os.path.basename(saved_path)}"
+    msg.set_content(body)
+    try:
+        content = Path(saved_path).read_text(encoding="utf-8")
+    except Exception:
+        content = ""
+    msg.add_attachment(content, filename=os.path.basename(saved_path), subtype="markdown", maintype="text")
+    msg["X-Priority"] = "3"
+
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port) as s:
+            s.starttls()
+            s.login(smtp_user, smtp_pass)
+            s.send_message(msg)
+        return msg
+    except Exception as exc:
+        _log(f"Failed sending email to {recipient}: {exc}")
+        return None
+
+
+def _report_email_send(saved_path: str, subject_suffix: str, *, report_body: str = "") -> bool:
+    if not _email_send_enabled() or not _is_bot2_email_enabled():
+        return False
+    recipient = _email_targets()
+    if not recipient:
+        return False
+
+    email_path = _ensure_markdown_report_path(saved_path, report_body)
+    if not email_path:
+        return False
+
+    report_name = os.path.basename(email_path or "")
+    subject = f"Telegram bot_2 report: {subject_suffix} - {report_name}"
+    msg = _build_report_email(subject, email_path, recipient, extra_body=report_body)
+    return bool(msg)
+
+
+def _collect_memory_summary_text() -> str:
+    workspace = getattr(_cb, "WORKSPACE_DIR", None)
+    if not workspace:
+        return ""
+    workspace_dir = Path(workspace)
+    memory_md = workspace_dir / "MEMORY.md"
+    memory_dir = workspace_dir / "memory"
+    segments = []
+    date_tag = datetime.now().strftime("%Y-%m-%d")
+    segments.append(f"# Memory Summary ({date_tag})")
+
+    if memory_md.exists():
+        try:
+            whole = memory_md.read_text(encoding="utf-8")
+            if whole.strip():
+                segments.append("## MEMORY.md")
+                segments.append(whole.strip())
+        except Exception:
+            segments.append("## MEMORY.md\n读取失败")
+    else:
+        segments.append("## MEMORY.md\n文件不存在")
+
+    if memory_dir.is_dir():
+        segments.append("## Daily Memory Notes")
+        for p in sorted(memory_dir.glob("*.md"), reverse=True)[:7]:
+            segments.append(f"### {p.name}")
+            try:
+                txt = p.read_text(encoding="utf-8").strip()
+                if txt:
+                    segments.append(txt)
+            except Exception:
+                segments.append("读取失败")
+    else:
+        segments.append("## Daily Memory Notes\n文件夹不存在")
+
+    content = "\n\n".join(segments).strip()
+    if len(content) <= 22000:
+        return content
+    return content[-22000:]
+
+
+def _write_memory_summary_file() -> str:
+    content = _collect_memory_summary_text()
+    if not content:
+        return ""
+    workspace = getattr(_cb, "WORKSPACE_DIR", None)
+    if workspace:
+        out_dir = Path(workspace) / "reports" / "bot4_memory"
+    else:
+        out_dir = _script_dir / "reports" / "bot4_memory"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"bot4_memory_summary_{datetime.now().strftime('%Y%m%d')}.md"
+    out_file.write_text(content, encoding="utf-8")
+    return str(out_file)
+
+
+def _send_bot4_memory_summary_email() -> str:
+    if not _is_bot4_daily_email_enabled():
+        return ""
+    summary = _write_memory_summary_file()
+    if not summary:
+        return "No memory content found"
+    recipient = _email_targets()
+    if not recipient:
+        return "No recipient configured"
+    msg = _build_report_email("Telegram bot_4 memory summary", summary, recipient, extra_body="Attached daily memory summary.")
+    if not msg:
+        return "Email send failed"
+    return ""
+
+
+_bot4_memory_scheduler_started = False
+
+
+def _run_bot4_memory_email_worker() -> None:
+    while True:
+        try:
+            delay = _next_run_delay_seconds()
+            if delay > 0:
+                time.sleep(delay)
+            if _is_bot4_daily_email_enabled():
+                err = _send_bot4_memory_summary_email()
+                if err:
+                    _log(f"Bot4 memory summary email issue: {err}")
+            else:
+                _log("Bot4 daily memory email disabled; skipping.")
+        except Exception as e:
+            _log(f"Bot4 memory scheduler error: {e}")
+            time.sleep(300)
+
+
+def _start_bot4_memory_email_scheduler() -> None:
+    global _bot4_memory_scheduler_started
+    if _bot4_memory_scheduler_started:
+        return
+    if not _is_bot4_daily_email_enabled():
+        return
+    _bot4_memory_scheduler_started = True
+    threading.Thread(target=_run_bot4_memory_email_worker, daemon=True).start()
 BOT3_SCENES = {
     "street": {
         "title": "街道",
@@ -1194,6 +1434,8 @@ async def _run_company_research_and_send(
         export_ref = await asyncio.to_thread(_export_report_path, path, "company_research")
         if export_ref:
             done_msg += f"\nSynced to: {export_ref}"
+        if await asyncio.to_thread(_report_email_send, path, "Company research", report_body=report[:3000]):
+            done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"Company research: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
 
@@ -1241,6 +1483,8 @@ async def _run_public_financial_analysis_and_send(
         export_ref = await asyncio.to_thread(_export_report_path, path, "public_financial_analysis")
         if export_ref:
             done_msg += f"\nSynced to: {export_ref}"
+        if await asyncio.to_thread(_report_email_send, path, "Public financial analysis", report_body=report[:3000]):
+            done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"Public financial analysis: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
 
@@ -1288,6 +1532,8 @@ async def _run_news_summary_and_send(
         export_ref = await asyncio.to_thread(_export_report_path, path, "news_summary")
         if export_ref:
             done_msg += f"\nSynced to: {export_ref}"
+        if await asyncio.to_thread(_report_email_send, path, "News summary", report_body=report[:3000]):
+            done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"News summary: {date_token} ({timezone_label})")
     await send_text_chunked(bot, chat_id, done_msg)
 
@@ -1329,6 +1575,8 @@ async def _run_web_search_and_send(
         export_ref = await asyncio.to_thread(_export_report_path, path, "web_search")
         if export_ref:
             done_msg += f"\nSynced to: {export_ref}"
+        if await asyncio.to_thread(_report_email_send, path, "Web search", report_body=report[:3000]):
+            done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"Web search: {query}")
     await send_text_chunked(bot, chat_id, done_msg)
 
@@ -2005,6 +2253,8 @@ def main():
         app.add_handler(MessageHandler(filters.VOICE, handle_voice_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(on_error)
+    if IS_BOT4:
+        _start_bot4_memory_email_scheduler()
 
     retry_delay = int(os.environ.get("BOT_POLL_RETRY_DELAY_SEC", "5").strip() or 5)
     max_delay = int(os.environ.get("BOT_POLL_RETRY_MAX_DELAY_SEC", "120").strip() or 120)
