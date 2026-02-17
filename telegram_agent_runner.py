@@ -1105,6 +1105,8 @@ def _export_report_to_s3(saved_path: str, feature_slug: str, bot_slug: str) -> s
     access_key = (os.environ.get("REPORT_EXPORT_AWS_ACCESS_KEY_ID") or "").strip()
     secret_key = (os.environ.get("REPORT_EXPORT_AWS_SECRET_ACCESS_KEY") or "").strip()
     session_token = (os.environ.get("REPORT_EXPORT_AWS_SESSION_TOKEN") or "").strip()
+    use_presigned = _is_truthy_env(os.environ.get("REPORT_EXPORT_S3_PRESIGNED_URLS", "1"))
+    presign_seconds = int((os.environ.get("REPORT_EXPORT_S3_PRESIGN_SECONDS") or "86400").strip() or "86400")
     public_base_url = (os.environ.get("REPORT_EXPORT_S3_PUBLIC_BASE_URL") or "").strip().rstrip("/")
 
     try:
@@ -1140,6 +1142,17 @@ def _export_report_to_s3(saved_path: str, feature_slug: str, bot_slug: str) -> s
     except Exception as exc:
         _log(f"Failed to upload report {saved_path} to s3://{bucket}/{object_key}: {exc}")
         return ""
+
+    if use_presigned:
+        try:
+            url = client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": object_key},
+                ExpiresIn=max(300, presign_seconds),
+            )
+            return url
+        except Exception as exc:
+            _log(f"Failed to generate presigned URL for s3://{bucket}/{object_key}: {exc}")
 
     if public_base_url:
         return f"{public_base_url}/{bucket}/{object_key}"
