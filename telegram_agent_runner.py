@@ -622,6 +622,7 @@ def _build_config() -> dict:
         commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
         if _bot_id in {"bot_1", "bot_3"}:
             commands["/self"] = "Generate a stylized self-portrait image that matches the active persona."
+            commands["/now"] = "Generate an image from the last 2 rounds of conversation + persona."
 
     return {
         "env": env,
@@ -1803,7 +1804,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         suffix = ""
         if _bot_id in {"bot_1", "bot_3"}:
-            suffix = " or /self"
+            suffix = " or /self or /now"
         await update.message.reply_text(
             f"Hi! Chat with me (memory & skills enabled), or use /snap{suffix} to generate a Visual Snapshot from our conversation."
         )
@@ -1821,8 +1822,8 @@ _BOT1_COLOR_POOL = [
     "black and gold", "ivory and rose",
 ]
 _BOT3_OUTFIT_POOL = [
-    "silk short skirt", "lace lingerie slip dress",
-    "wet t-shirt barely covering", "semi-transparent lingerie",
+    "silk long dress", "lace lingerie slip dress",
+    "elegant beautiful japanese kimono", "semi-transparent lingerie",
     "silk low-cut camisole", "satin robe",
     "crop top and mini skirt", "only hands/angle covering",
 ]
@@ -1932,6 +1933,89 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
         return "", f"Prompt generation failed: {exc!s}"
 
 
+def _now_portrait_prompt(character_prompt: str, last_2_rounds: list[tuple[str, str]], chat_backend: str = "grok", xai_key: str = "") -> tuple[str, str]:
+    """Generate image prompt from persona + last 2 rounds of conversation."""
+    if not (character_prompt or "").strip():
+        return "", "No character prompt."
+    if not last_2_rounds:
+        return "", "No conversation yet. Chat at least 2 turns first."
+    system = (
+        "You are an image prompt writer for high-quality character scene generation.\n"
+        "Create one English prompt for xAI Imagine.\n"
+        "Requirements:\n"
+        "- One character only, close portrait style.\n"
+        "- Depict the character in a scene/moment inspired by the recent conversation.\n"
+        "- Elegant and stylish fabric details (silk, satin, soft drape), consistent with persona.\n"
+        "- Atmosphere and background should match persona themes and conversation context.\n"
+        "Return a single line with only the prompt."
+    )
+    rounds_text = ""
+    for i, (u, a) in enumerate(last_2_rounds, 1):
+        rounds_text += f"Round {i}:\nUser: {u or ''}\nAssistant: {a or ''}\n\n"
+    outfit, color_scheme = _pick_random_outfit_and_color(_bot_id)
+    location = _pick_random_location(_bot_id)
+    outfit_hint = ""
+    if outfit and color_scheme:
+        outfit_hint = f"This time's outfit (must use): {outfit}. Color scheme (must use): {color_scheme}."
+    if location:
+        outfit_hint += f" Location/background (must use): {location}."
+    if outfit_hint:
+        outfit_hint += "\n\n"
+    user = (
+        f"{outfit_hint}"
+        "Based on the persona and the last 2 rounds of conversation below, generate a sexy explicit and beautiful portrait prompt that captures the current moment/scene.\n\n"
+        "Persona:\n"
+        f"{character_prompt.strip()}\n\n"
+        "Last 2 rounds of conversation:\n"
+        f"{rounds_text.strip()}\n\n"
+    )
+    try:
+        prompt, err = _dp._chat_with_fallback(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            chat_backend,
+            xai_key,
+            max_tokens=320,
+            temperature=0.3,
+            timeout=60,
+        )
+        if err:
+            return "", f"Prompt generation failed: {err}"
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return "", "Prompt generation returned empty content."
+        return prompt, ""
+    except Exception as exc:
+        return "", f"Prompt generation failed: {exc!s}"
+
+
+def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, str]]) -> tuple[str, str]:
+    if _bot_id not in {"bot_1", "bot_3"}:
+        return "", "This bot does not support /now."
+    chat_backend = (os.environ.get("SNAP_CHAT_BACKEND", "grok") or "grok").strip().lower()
+    if chat_backend not in {"grok", "lan"}:
+        chat_backend = "grok"
+    xai_key = (os.environ.get("XAI_API_KEY") or "").strip()
+    if not xai_key:
+        return "", "Missing XAI_API_KEY."
+    prompt, err = _now_portrait_prompt(character_prompt, last_2_rounds, chat_backend, xai_key)
+    if err:
+        return "", err
+    last_error = ""
+    path = None
+    for i in range(2):
+        try:
+            path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_now_{i + 1}")
+            if path:
+                break
+        except Exception as exc:
+            last_error = str(exc)
+    if path:
+        return path, ""
+    if not last_error:
+        last_error = "xAI image generation failed."
+    return "", f"xAI image generation failed: {last_error}"
+
+
 def _generate_self_portrait_image(character_prompt: str) -> tuple[str, str]:
     if _bot_id not in {"bot_1", "bot_3"}:
         return "", "This bot does not support /self."
@@ -1995,6 +2079,44 @@ async def cmd_self(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_text_chunked(context.bot, chat_id, f"Failed to send self portrait image: {e!s}")
 
     asyncio.create_task(_do_self_and_send())
+
+
+async def cmd_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if _bot_id not in {"bot_1", "bot_3"}:
+        await update.message.reply_text("Only bot_1 and bot_3 support /now currently.")
+        return
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    history = state.get("history") or []
+    if len(history) < 2:
+        await update.message.reply_text("No conversation yet. Chat at least 2 turns first, then try /now.")
+        return
+    last_2_rounds = history[-2:]
+    character_prompt = (state.get("character_prompt") or DEFAULT_PERSONA or "").strip()
+    await update.message.reply_text("Generating image from recent conversation… 生成中，可继续聊天。")
+
+    async def _do_now_and_send():
+        path, err = await asyncio.to_thread(_generate_now_image, character_prompt, last_2_rounds)
+        if err:
+            await send_text_chunked(context.bot, chat_id, err)
+            return
+        try:
+            with open(path, "rb") as f:
+                caption = "Now"
+                if len(caption) > TELEGRAM_MAX_CAPTION_LENGTH:
+                    caption = caption[:TELEGRAM_MAX_CAPTION_LENGTH]
+                await asyncio.wait_for(
+                    context.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=f,
+                        caption=caption,
+                    ),
+                    timeout=TELEGRAM_SEND_TIMEOUT_SEC,
+                )
+        except Exception as e:
+            await send_text_chunked(context.bot, chat_id, f"Failed to send image: {e!s}")
+
+    asyncio.create_task(_do_now_and_send())
 
 
 async def on_error(update: Update | None, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2443,6 +2565,7 @@ def main():
         app.add_handler(CommandHandler("snap", cmd_snap))
         if _bot_id in {"bot_1", "bot_3"}:
             app.add_handler(CommandHandler("self", cmd_self))
+            app.add_handler(CommandHandler("now", cmd_now))
     app.add_handler(CommandHandler("clear", cmd_clear))
     if IS_BOT4:
         app.add_handler(CommandHandler("r", cmd_confirm))
