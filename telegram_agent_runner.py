@@ -1812,14 +1812,12 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
     if not (character_prompt or "").strip():
         return "", "No character prompt."
     system = (
-        "You are an image prompt writer for safe, high-quality character portrait generation.\n"
+        "You are an image prompt writer for high-quality character portrait generation.\n"
         "Create one English prompt for xAI Imagine.\n"
         "Requirements:\n"
         "- One character only, close portrait/self-portrait style.\n"
         "- Elegant and stylish fabric details (silk, satin, soft drape, rich texture), consistent with persona.\n"
         "- Atmosphere and background should match persona themes.\n"
-        "- No nudity, no explicit sexual content, no adult themes, no violence."
-        "- Do not mention gore or policy-sensitive material.\n"
         "Return a single line with only the prompt."
     )
     user = (
