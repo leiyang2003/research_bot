@@ -20,6 +20,20 @@ services:
         value: REPLACE_WITH_GROK_API_KEY
       - key: REPORT_EXPORT_GIT_ENABLED
         value: "0"
+      - key: REPORT_EXPORT_TARGET
+        value: s3
+      - key: REPORT_EXPORT_S3_BUCKET
+        value: REPLACE_WITH_REPORT_EXPORT_S3_BUCKET
+      - key: REPORT_EXPORT_S3_PREFIX
+        value: telegram-bot-reports
+      - key: REPORT_EXPORT_AWS_REGION
+        value: us-east-1
+      - key: REPORT_EXPORT_AWS_ACCESS_KEY_ID
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_ACCESS_KEY_ID
+      - key: REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+      - key: REPORT_EXPORT_S3_PUBLIC_BASE_URL
+        value: ""
 
   - type: worker
     name: telegram-bot-2
@@ -42,6 +56,20 @@ services:
         value: REPLACE_WITH_GROK_API_KEY
       - key: REPORT_EXPORT_GIT_ENABLED
         value: "0"
+      - key: REPORT_EXPORT_TARGET
+        value: s3
+      - key: REPORT_EXPORT_S3_BUCKET
+        value: REPLACE_WITH_REPORT_EXPORT_S3_BUCKET
+      - key: REPORT_EXPORT_S3_PREFIX
+        value: telegram-bot-reports
+      - key: REPORT_EXPORT_AWS_REGION
+        value: us-east-1
+      - key: REPORT_EXPORT_AWS_ACCESS_KEY_ID
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_ACCESS_KEY_ID
+      - key: REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+      - key: REPORT_EXPORT_S3_PUBLIC_BASE_URL
+        value: ""
 
   - type: worker
     name: telegram-bot-3
@@ -64,6 +92,20 @@ services:
         value: REPLACE_WITH_GROK_API_KEY
       - key: REPORT_EXPORT_GIT_ENABLED
         value: "0"
+      - key: REPORT_EXPORT_TARGET
+        value: s3
+      - key: REPORT_EXPORT_S3_BUCKET
+        value: REPLACE_WITH_REPORT_EXPORT_S3_BUCKET
+      - key: REPORT_EXPORT_S3_PREFIX
+        value: telegram-bot-reports
+      - key: REPORT_EXPORT_AWS_REGION
+        value: us-east-1
+      - key: REPORT_EXPORT_AWS_ACCESS_KEY_ID
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_ACCESS_KEY_ID
+      - key: REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+      - key: REPORT_EXPORT_S3_PUBLIC_BASE_URL
+        value: ""
 
   - type: worker
     name: telegram-bot-4
@@ -86,3 +128,17 @@ services:
         value: REPLACE_WITH_GROK_API_KEY
       - key: REPORT_EXPORT_GIT_ENABLED
         value: "0"
+      - key: REPORT_EXPORT_TARGET
+        value: s3
+      - key: REPORT_EXPORT_S3_BUCKET
+        value: REPLACE_WITH_REPORT_EXPORT_S3_BUCKET
+      - key: REPORT_EXPORT_S3_PREFIX
+        value: telegram-bot-reports
+      - key: REPORT_EXPORT_AWS_REGION
+        value: us-east-1
+      - key: REPORT_EXPORT_AWS_ACCESS_KEY_ID
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_ACCESS_KEY_ID
+      - key: REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+        value: REPLACE_WITH_REPORT_EXPORT_AWS_SECRET_ACCESS_KEY
+      - key: REPORT_EXPORT_S3_PUBLIC_BASE_URL
+        value: ""

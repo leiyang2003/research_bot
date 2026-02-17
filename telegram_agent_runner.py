@@ -92,6 +92,27 @@ IS_BOT4 = _bot_id == "bot_4" if _workspace_env else False
 BOT4_PENDING_MODE = "awaiting_confirmation"
 BOT3_PROACTIVE_ENABLED = os.environ.get("BOT3_PROACTIVE_ENABLED", "1").strip().lower() in ("1", "true", "yes")
 BOT3_PROGRESS_HEADER_ENABLED = os.environ.get("BOT3_PROGRESS_HEADER", "0").strip().lower() in ("1", "true", "yes", "on")
+REPORT_EXPORT_MASTER_ENABLED = os.environ.get("REPORT_EXPORT_GIT_ENABLED", None)
+
+
+def _is_truthy_env(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _report_export_enabled() -> bool:
+    if REPORT_EXPORT_MASTER_ENABLED is not None:
+        return _is_truthy_env(REPORT_EXPORT_MASTER_ENABLED)
+    return _is_truthy_env(os.environ.get("REPORT_EXPORT_ENABLED", "0"))
+
+
+def _report_export_target() -> str:
+    return (os.environ.get("REPORT_EXPORT_TARGET", "s3")).strip().lower()
+
+
+def _slugify_export_segment(value: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]", "-", (value or "").strip())
+    slug = re.sub(r"-{2,}", "-", slug).strip("-.")
+    return slug or "default"
 
 BOT3_SCENES = {
     "street": {
@@ -1053,6 +1074,78 @@ def _resolve_skill_output_dir(feature_dir: str) -> str:
     return os.path.normpath(str(reports_root / feature_dir))
 
 
+def _export_report_path(saved_path: str, feature: str) -> str:
+    if not _report_export_enabled():
+        return ""
+    if not saved_path or not os.path.isfile(saved_path):
+        return ""
+
+    feature_slug = _slugify_export_segment(feature)
+    bot_slug = _slugify_export_segment(_bot_id or "default")
+    target = _report_export_target()
+    if target not in {"s3", "aws"}:
+        _log(f"Unknown REPORT_EXPORT_TARGET value: {target}")
+        return ""
+
+    if target == "s3":
+        return _export_report_to_s3(saved_path, feature_slug, bot_slug)
+
+    return ""
+
+
+def _export_report_to_s3(saved_path: str, feature_slug: str, bot_slug: str) -> str:
+    bucket = (os.environ.get("REPORT_EXPORT_S3_BUCKET") or "").strip()
+    if not bucket:
+        _log("REPORT_EXPORT_S3_BUCKET is not set; skipping report export.")
+        return ""
+
+    prefix = (os.environ.get("REPORT_EXPORT_S3_PREFIX") or "").strip().strip("/")
+    region = (os.environ.get("REPORT_EXPORT_AWS_REGION") or "").strip()
+    endpoint_url = (os.environ.get("REPORT_EXPORT_AWS_ENDPOINT_URL") or "").strip()
+    access_key = (os.environ.get("REPORT_EXPORT_AWS_ACCESS_KEY_ID") or "").strip()
+    secret_key = (os.environ.get("REPORT_EXPORT_AWS_SECRET_ACCESS_KEY") or "").strip()
+    session_token = (os.environ.get("REPORT_EXPORT_AWS_SESSION_TOKEN") or "").strip()
+    public_base_url = (os.environ.get("REPORT_EXPORT_S3_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+
+    try:
+        import boto3
+    except ModuleNotFoundError:
+        _log("boto3 is not installed. Add boto3 to requirements.txt to enable report export.")
+        return ""
+
+    source = Path(saved_path)
+    stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    object_name = f"{stamp}_{source.name}"
+
+    key_parts: list[str] = []
+    if prefix:
+        key_parts.append(prefix)
+    key_parts.extend([bot_slug, feature_slug, object_name])
+    object_key = "/".join(key_parts)
+
+    client_kwargs = {}
+    if region:
+        client_kwargs["region_name"] = region
+    if endpoint_url:
+        client_kwargs["endpoint_url"] = endpoint_url
+    if access_key and secret_key:
+        client_kwargs["aws_access_key_id"] = access_key
+        client_kwargs["aws_secret_access_key"] = secret_key
+        if session_token:
+            client_kwargs["aws_session_token"] = session_token
+
+    try:
+        client = boto3.client("s3", **client_kwargs)
+        client.upload_file(str(source), bucket, object_key)
+    except Exception as exc:
+        _log(f"Failed to upload report {saved_path} to s3://{bucket}/{object_key}: {exc}")
+        return ""
+
+    if public_base_url:
+        return f"{public_base_url}/{bucket}/{object_key}"
+    return f"s3://{bucket}/{object_key}"
+
+
 async def _run_company_research_and_send(
     bot,
     chat_id: int,
@@ -1085,6 +1178,9 @@ async def _run_company_research_and_send(
     done_msg = f"Company report is ready for {company} ({depth})."
     if path:
         done_msg += f"\nSaved to: {path}"
+        export_ref = await asyncio.to_thread(_export_report_path, path, "company_research")
+        if export_ref:
+            done_msg += f"\nSynced to: {export_ref}"
     await send_report_file(bot, chat_id, path or "", f"Company research: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
 
@@ -1129,6 +1225,9 @@ async def _run_public_financial_analysis_and_send(
     done_msg = f"Public financial analysis is ready for {company} ({depth})."
     if path:
         done_msg += f"\nSaved to: {path}"
+        export_ref = await asyncio.to_thread(_export_report_path, path, "public_financial_analysis")
+        if export_ref:
+            done_msg += f"\nSynced to: {export_ref}"
     await send_report_file(bot, chat_id, path or "", f"Public financial analysis: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
 
@@ -1173,6 +1272,9 @@ async def _run_news_summary_and_send(
     done_msg = f"News summary is ready for {date_token} ({timezone_label})."
     if path:
         done_msg += f"\nSaved to: {path}"
+        export_ref = await asyncio.to_thread(_export_report_path, path, "news_summary")
+        if export_ref:
+            done_msg += f"\nSynced to: {export_ref}"
     await send_report_file(bot, chat_id, path or "", f"News summary: {date_token} ({timezone_label})")
     await send_text_chunked(bot, chat_id, done_msg)
 
@@ -1211,6 +1313,9 @@ async def _run_web_search_and_send(
     done_msg = f"Web search report is ready: {query}"
     if path:
         done_msg += f"\nSaved to: {path}"
+        export_ref = await asyncio.to_thread(_export_report_path, path, "web_search")
+        if export_ref:
+            done_msg += f"\nSynced to: {export_ref}"
     await send_report_file(bot, chat_id, path or "", f"Web search: {query}")
     await send_text_chunked(bot, chat_id, done_msg)
 
