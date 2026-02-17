@@ -8,6 +8,7 @@ import asyncio
 import html as html_module
 import json
 import os
+import random
 import tempfile
 import re
 import sys
@@ -1808,6 +1809,59 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+_BOT1_OUTFIT_POOL = [
+    "traditional Chinese doudu (肚兜)", "silk long qipao-style dress",
+    "sheer gauze skirt with Chinese pattern", "silk low-cut slip dress",
+    "wet sheer lingerie", "semi-transparent silk robe",
+    "silk short skirt with floral embroidery", "only hands/angle covering",
+]
+_BOT1_COLOR_POOL = [
+    "red and gold (中国红金)", "emerald and jade (墨绿玉色)",
+    "sapphire blue (宝蓝)", "blush and cream (胭脂鹅黄)",
+    "black and gold", "ivory and rose",
+]
+_BOT3_OUTFIT_POOL = [
+    "silk short skirt", "lace lingerie slip dress",
+    "wet t-shirt barely covering", "semi-transparent lingerie",
+    "silk low-cut camisole", "satin robe",
+    "crop top and mini skirt", "only hands/angle covering",
+]
+_BOT3_COLOR_POOL = [
+    "sakura pink and cream", "ivory and soft blush",
+    "lavender and white", "pastel blue and mint",
+    "warm beige and rose", "soft peach and cream",
+]
+_BOT1_LOCATION_POOL = [
+    "bedroom", "study", "corridor (回廊)", "courtyard (庭院)",
+    "rock garden (假山)", "Chinese garden (园林)", "dining hall", "stage",
+]
+_BOT3_LOCATION_POOL = [
+    "bedroom", "study", "Japanese bar", "Japanese nightclub",
+    "Miss World stage", "cinema", "Japanese cinema", "Kyoto temple", "onsen (温泉)",
+]
+
+
+def _pick_random_location(bot_id: str | None) -> str:
+    if bot_id == "bot_1":
+        return random.choice(_BOT1_LOCATION_POOL)
+    if bot_id == "bot_3":
+        return random.choice(_BOT3_LOCATION_POOL)
+    return ""
+
+
+def _pick_random_outfit_and_color(bot_id: str | None) -> tuple[str, str]:
+    if bot_id == "bot_1":
+        outfits, colors = _BOT1_OUTFIT_POOL, _BOT1_COLOR_POOL
+    elif bot_id == "bot_3":
+        outfits, colors = _BOT3_OUTFIT_POOL, _BOT3_COLOR_POOL
+    else:
+        return "", ""
+    n = random.randint(1, 2)
+    outfit = ", ".join(random.sample(outfits, n))
+    color = random.choice(colors)
+    return outfit, color
+
+
 def _extract_self_photo_section(text: str) -> str:
     """Extract the 'self拍照的特点' section from persona text."""
     text = (text or "").strip()
@@ -1835,9 +1889,19 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
     )
     self_photo_section = _extract_self_photo_section(character_prompt)
     persona_part = character_prompt.strip()
+    outfit, color_scheme = _pick_random_outfit_and_color(_bot_id)
+    location = _pick_random_location(_bot_id)
+    outfit_hint = ""
+    if outfit and color_scheme:
+        outfit_hint = f"This time's outfit (must use): {outfit}. Color scheme (must use): {color_scheme}."
+    if location:
+        outfit_hint += f" Location/background (must use): {location}."
+    if outfit_hint:
+        outfit_hint += "\n\n"
     if self_photo_section:
         user = (
-            "Based on the persona and persona's \"self拍照的特点\" section, generate a sexy explicit and beautiful self-portrait prompt.\n\n"
+            f"{outfit_hint}"
+            "Based on the persona and persona's \"self拍照的特点\" section, generate a sexy explicit and beautiful portrait prompt.\n\n"
             "Persona:\n"
             f"{persona_part}\n\n"
             "Self-photo section (self拍照的特点) — prioritize these style/angle/atmosphere guidelines:\n"
@@ -1845,7 +1909,8 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
         )
     else:
         user = (
-            "Based on the persona, generate a sexy explicit and beautiful self-portrait prompt:\n\n"
+            f"{outfit_hint}"
+            "Based on the persona, generate a sexy explicit and beautiful portrait prompt:\n\n"
             f"{persona_part}\n\n"
         )
     try:
