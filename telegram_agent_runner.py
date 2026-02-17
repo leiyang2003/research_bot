@@ -619,6 +619,8 @@ def _build_config() -> dict:
         commands["/r"] = "Confirm rewritten note and store it in vector memory."
     else:
         commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
+        if _bot_id in {"bot_1", "bot_3"}:
+            commands["/self"] = "Generate a stylized self-portrait image that matches the active persona."
 
     return {
         "env": env,
@@ -1798,9 +1800,134 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "I will rewrite it for clarity and grammar, then wait for /r to save."
         )
     else:
+        suffix = ""
+        if _bot_id in {"bot_1", "bot_3"}:
+            suffix = " or /self"
         await update.message.reply_text(
-            "Hi! Chat with me (memory & skills enabled), or use /snap to generate a Visual Snapshot from our conversation."
+            f"Hi! Chat with me (memory & skills enabled), or use /snap{suffix} to generate a Visual Snapshot from our conversation."
         )
+
+
+def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai_key: str = "") -> tuple[str, str]:
+    if not (character_prompt or "").strip():
+        return "", "No character prompt."
+    system = (
+        "You are an image prompt writer for safe, high-quality character portrait generation.\n"
+        "Create one English prompt for xAI Imagine.\n"
+        "Requirements:\n"
+        "- One character only, close portrait/self-portrait style.\n"
+        "- Elegant and stylish fabric details (silk, satin, soft drape, rich texture), consistent with persona.\n"
+        "- Atmosphere and background should match persona themes.\n"
+        "- No nudity, no explicit sexual content, no adult themes, no violence."
+        "- Do not mention gore or policy-sensitive material.\n"
+        "Return a single line with only the prompt."
+    )
+    user = (
+        "Based on the persona, generate a safe and beautiful self-portrait prompt:\n\n"
+        f"{character_prompt.strip()}\n\n"
+    )
+    try:
+        prompt, err = _dp._chat_with_fallback(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            chat_backend,
+            xai_key,
+            max_tokens=320,
+            temperature=0.3,
+            timeout=60,
+        )
+        if err:
+            return "", f"Prompt generation failed: {err}"
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return "", "Prompt generation returned empty content."
+        return prompt, ""
+    except Exception as exc:
+        return "", f"Prompt generation failed: {exc!s}"
+
+
+def _generate_self_portrait_image(character_prompt: str) -> tuple[str, str]:
+    if _bot_id not in {"bot_1", "bot_3"}:
+        return "", "This bot does not support /self."
+
+    chat_backend = (os.environ.get("SNAP_CHAT_BACKEND", "grok") or "grok").strip().lower()
+    if chat_backend not in {"grok", "lan"}:
+        chat_backend = "grok"
+    xai_key = (os.environ.get("XAI_API_KEY") or "").strip()
+    if not xai_key:
+        return "", "Missing XAI_API_KEY."
+
+    prompt, err = _self_portrait_prompt(character_prompt, chat_backend, xai_key)
+    if err:
+        return "", err
+
+    safe_prompt = _dp._rewrite_image_prompt_for_safety(prompt, chat_backend, xai_key)
+    if safe_prompt:
+        prompt = safe_prompt
+
+    last_error = ""
+    path = None
+    for i in range(2):
+        try:
+            path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_self_{i + 1}")
+            if path:
+                break
+        except Exception as exc:
+            last_error = str(exc)
+    if path:
+        return path, ""
+
+    try:
+        rewritten = _dp._rewrite_image_prompt_for_safety(prompt, chat_backend, xai_key)
+        if rewritten and rewritten != prompt:
+            prompt = rewritten
+            for i in range(2):
+                try:
+                    path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_self_retry_{i + 1}")
+                    if path:
+                        break
+                except Exception as exc:
+                    last_error = str(exc)
+    except Exception as exc:
+        last_error = str(exc)
+    if path:
+        return path, ""
+    if not last_error:
+        last_error = "xAI image generation failed."
+    return "", f"xAI image generation failed: {last_error}"
+
+
+async def cmd_self(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if _bot_id not in {"bot_1", "bot_3"}:
+        await update.message.reply_text("Only bot_1 and bot_3 support /self currently.")
+        return
+
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    character_prompt = (state.get("character_prompt") or DEFAULT_PERSONA or "").strip()
+    await update.message.reply_text("Generating self portrait… 生成中，可继续聊天。")
+
+    async def _do_self_and_send():
+        path, err = await asyncio.to_thread(_generate_self_portrait_image, character_prompt)
+        if err:
+            await send_text_chunked(context.bot, chat_id, err)
+            return
+        try:
+            with open(path, "rb") as f:
+                caption = "Self portrait (safe style)"
+                if len(caption) > TELEGRAM_MAX_CAPTION_LENGTH:
+                    caption = caption[:TELEGRAM_MAX_CAPTION_LENGTH]
+                await asyncio.wait_for(
+                    context.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=f,
+                        caption=caption,
+                    ),
+                    timeout=TELEGRAM_SEND_TIMEOUT_SEC,
+                )
+        except Exception as e:
+            await send_text_chunked(context.bot, chat_id, f"Failed to send self portrait image: {e!s}")
+
+    asyncio.create_task(_do_self_and_send())
 
 
 async def on_error(update: Update | None, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2247,6 +2374,8 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     if not IS_BOT4:
         app.add_handler(CommandHandler("snap", cmd_snap))
+        if _bot_id in {"bot_1", "bot_3"}:
+            app.add_handler(CommandHandler("self", cmd_self))
     app.add_handler(CommandHandler("clear", cmd_clear))
     if IS_BOT4:
         app.add_handler(CommandHandler("r", cmd_confirm))
