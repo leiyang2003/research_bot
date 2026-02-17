@@ -41,9 +41,28 @@ if load_dotenv is not None:
     except Exception:
         pass
 
-DEFAULT_OUTPUT_DIR = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "reports", "news_summary")
-)
+
+def _resolve_default_output_dir(feature_dir: str) -> str:
+    explicit_root = (os.environ.get("REPORTS_ROOT") or "").strip()
+    if explicit_root:
+        return os.path.normpath(os.path.join(os.path.expanduser(explicit_root), feature_dir))
+
+    workspace = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
+    if workspace:
+        base_dir = Path(workspace)
+    else:
+        base_dir = _script_dir.parents[2]
+
+    reports_root = base_dir / "reports"
+    if reports_root.is_dir():
+        return os.path.normpath(str(reports_root / feature_dir))
+    if reports_root.is_symlink():
+        fallback_root = base_dir / "runtime_reports"
+        return os.path.normpath(str(fallback_root / feature_dir))
+
+    return os.path.normpath(str(reports_root / feature_dir))
+
+DEFAULT_OUTPUT_DIR = _resolve_default_output_dir("news_summary")
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 
 MIN_ITEMS_PER_CATEGORY = 2
