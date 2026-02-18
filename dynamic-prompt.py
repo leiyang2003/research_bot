@@ -321,6 +321,14 @@ SNAP_IMAGE_STYLE = (
 )
 XAI_IMAGINE_URL = "https://api.x.ai/v1/images/generations"
 XAI_IMAGINE_MODEL = "grok-imagine-image"
+XAI_IMAGINE_MODEL_FALLBACK = ("grok-2-image",)
+SEMI_REALISTIC_PREFIX = (
+    "masterpiece, best quality, ultra-detailed, 8k resolution, intricate skin texture, "
+    "highly detailed illustration, semi-realistic anime style blended with realistic digital painting, "
+    "anime aesthetics with photorealistic rendering, glossy oiled skin, wet sheen and specular highlights on skin, "
+    "erotic digital art, sensual lighting, soft cinematic shadows emphasizing curves, "
+    "art by sakimichan, wlop, rangiku, pixiv trending artists, professional erotic illustration"
+)
 _CHINESE_TRADITIONAL_GARMENT_KEYWORDS = (
     "qipao",
     "cheongsam",
@@ -896,6 +904,49 @@ def _rewrite_image_prompt_for_safety(prompt: str, chat_backend: str, xai_api_key
         return ""
 
 
+def _resolve_xai_imagine_models() -> list[str]:
+    """Resolve xAI image model candidates, allowing env override/extra fallbacks."""
+    models: list[str] = []
+    configured = (os.environ.get("XAI_IMAGINE_MODELS") or "").strip()
+    if configured:
+        for model in configured.split(","):
+            m = model.strip()
+            if m and m not in models:
+                models.append(m)
+    if XAI_IMAGINE_MODEL and XAI_IMAGINE_MODEL not in models:
+        models.append(XAI_IMAGINE_MODEL)
+    for m in XAI_IMAGINE_MODEL_FALLBACK:
+        if m not in models:
+            models.append(m)
+    return models
+
+
+def _extract_xai_imagine_error(response: requests.Response | None) -> str:
+    if response is None:
+        return "No response from xAI."
+    status = getattr(response, "status_code", "")
+    try:
+        payload = response.json()
+    except Exception:
+        text = (response.text or "").strip()
+        return f"HTTP {status}: {text[:240]}" if text else f"HTTP {status}"
+    if not isinstance(payload, dict):
+        return f"HTTP {status}: {str(payload)[:240]}"
+    err = payload.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("detail") or err.get("type")
+        if isinstance(msg, str) and msg.strip():
+            return f"HTTP {status}: {msg.strip()}"
+    msg = payload.get("message")
+    if isinstance(msg, str) and msg.strip():
+        return f"HTTP {status}: {msg.strip()}"
+    detail = payload.get("detail")
+    if isinstance(detail, str) and detail.strip():
+        return f"HTTP {status}: {detail.strip()}"
+    text = (response.text or "").strip()
+    return f"HTTP {status}: {text[:240]}" if text else f"HTTP {status}"
+
+
 def _call_xai_imagine(prompt: str, api_key: str, filename_suffix: str = "") -> str | None:
     """
     Call xAI Imagine API; download image and save to SNAP_LOG_DIR.
@@ -906,46 +957,101 @@ def _call_xai_imagine(prompt: str, api_key: str, filename_suffix: str = "") -> s
     if not (prompt or prompt.strip()) or not (api_key or "").strip():
         return None
     key = api_key.strip()
+    model_candidates = _resolve_xai_imagine_models()
+    last_error = "xAI 图片生成失败：接口返回为空。"
+    semi_realistic_failed = False
     try:
         SNAP_LOG_DIR.mkdir(parents=True, exist_ok=True)
-        body = {"model": XAI_IMAGINE_MODEL, "prompt": prompt.strip()}
-        r = requests.post(
-            XAI_IMAGINE_URL,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {key}",
-            },
-            json=body,
-            timeout=120,
-        )
-        r.raise_for_status()
-        data = r.json()
-        items = data.get("data") or []
-        if not items:
-            return None
-        first = items[0]
-        url = first.get("url")
-        b64 = first.get("b64_json")
-        if url:
-            img_r = requests.get(url, timeout=60)
-            img_r.raise_for_status()
-            raw = img_r.content
-        elif b64:
-            raw = base64.b64decode(b64)
-        else:
-            return None
-        if len(raw) < 100:
-            return None
-        import time as _t
-        suffix = (filename_suffix or "").strip()
-        fname = f"snap_{_t.strftime('%Y%m%d_%H%M%S', _t.localtime())}{suffix}.jpg"
-        path = SNAP_LOG_DIR / fname
-        with open(path, "wb") as f:
-            f.write(raw)
-        return str(path)
-    except requests.RequestException as e:
-        _dlog("xAI Imagine request failed", {"error": str(e)}, "xai_imagine")
-        raise
+        for model in model_candidates:
+            attempts = [(prompt.strip(), "default")]
+            if model == XAI_IMAGINE_MODEL:
+                attempts.append((f"{SEMI_REALISTIC_PREFIX} {prompt.strip()}", "semi_realistic"))
+            for current_prompt, prompt_type in attempts:
+                body = {"model": model, "prompt": current_prompt, "n": 1}
+                try:
+                    r = requests.post(
+                        XAI_IMAGINE_URL,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {key}",
+                        },
+                        json=body,
+                        timeout=120,
+                    )
+                except requests.RequestException as e:
+                    if prompt_type == "semi_realistic":
+                        semi_realistic_failed = True
+                    last_error = f"xAI 图片生成失败：模型 {model} 请求异常：{e}"
+                    _dlog(
+                        "xAI Imagine request exception",
+                        {"model": model, "error": str(e)},
+                        "xai_imagine",
+                    )
+                    continue
+
+                if not r.ok:
+                    if prompt_type == "semi_realistic":
+                        semi_realistic_failed = True
+                    last_error = _extract_xai_imagine_error(r)
+                    _dlog(
+                        "xAI Imagine request failed",
+                        {"model": model, "status": r.status_code, "error": last_error},
+                        "xai_imagine",
+                    )
+                    continue
+
+                data = r.json()
+                items = data.get("data") or []
+                if not items:
+                    if prompt_type == "semi_realistic":
+                        semi_realistic_failed = True
+                    last_error = "xAI 图片生成失败：接口返回为空。"
+                    continue
+                first = items[0]
+                url = first.get("url")
+                b64 = first.get("b64_json")
+                if url:
+                    try:
+                        img_r = requests.get(url, timeout=60)
+                        img_r.raise_for_status()
+                        raw = img_r.content
+                    except requests.RequestException as e:
+                        if prompt_type == "semi_realistic":
+                            semi_realistic_failed = True
+                        last_error = f"xAI 图片下载失败：{e}"
+                        _dlog(
+                            "xAI Imagine image download failed",
+                            {"model": model, "error": str(e)},
+                            "xai_imagine",
+                        )
+                        continue
+                elif b64:
+                    raw = base64.b64decode(b64)
+                else:
+                    if prompt_type == "semi_realistic":
+                        semi_realistic_failed = True
+                    last_error = "xAI 图片生成失败：响应中未包含图片。"
+                    continue
+                if len(raw) < 100:
+                    if prompt_type == "semi_realistic":
+                        semi_realistic_failed = True
+                    last_error = "xAI 图片生成失败：图片内容不完整。"
+                    continue
+                import time as _t
+
+                suffix = (filename_suffix or "").strip()
+                fname = f"snap_{_t.strftime('%Y%m%d_%H%M%S', _t.localtime())}{suffix}.jpg"
+                path = SNAP_LOG_DIR / fname
+                with open(path, "wb") as f:
+                    f.write(raw)
+                return str(path)
+        raise RuntimeError(last_error)
+    except RuntimeError as e:
+        msg = str(e)
+        if semi_realistic_failed and "Semi realistic failed." not in msg:
+            msg = f"{msg} Semi realistic failed."
+        _dlog("xAI Imagine request failed", {"error": msg}, "xai_imagine")
+        raise RuntimeError(msg)
     except Exception as e:
         _dlog("xAI Imagine error", {"error": str(type(e).__name__), "message": str(e)}, "xai_imagine")
         raise
