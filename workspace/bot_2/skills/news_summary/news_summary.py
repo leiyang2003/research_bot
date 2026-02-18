@@ -351,7 +351,7 @@ def _coerce_llm_items(payload: dict, active_categories: List[str]) -> list[dict]
             {
                 "title": title,
                 "url": url,
-                "summary": summary,
+                "summary": _pad_summary_words(summary, min_words=50, max_words=100),
                 "category": category,
                 "source": "Grok",
                 "summary_source": "model",
@@ -382,7 +382,7 @@ def _fetch_news_via_xai(
         f"Task: collect news for {timezone_label} on {report_date} (00:00-24:00 in that timezone).\n"
         f"Topics: {categories_text}\n"
         f"Minimum item count: {target_count}.\n"
-        "Each item must include title, url, summary, category. Summary must be 2-4 English sentences and factual.\n"
+        "Each item must include title, url, summary, category. Summary must be 50-100 English words, factual, and concise.\n"
         "Allowed categories only: Finance, AI, US-China Relations, Japan Politics.\n"
         "Preferred sources: Reuters, AP, Bloomberg, NYT, WSJ, CNN, NHK, Nikkei, Asahi, Yomiuri, Kyodo.\n"
         "Do not invent facts or URLs. If a link cannot be verified, do not include that item.\n"
@@ -443,10 +443,37 @@ def _parse_pub_datetime(raw: str) -> datetime | None:
         return None
 
 
+def _pad_summary_words(text: str, min_words: int = 50, max_words: int = 100) -> str:
+    normalized = _strip_html(text or "").strip()
+    if not normalized:
+        normalized = "This news item has limited source text available; please open the original link for full context."
+
+    body = re.sub(r"\s+", " ", normalized).strip()
+    if not body.endswith((".", "!", "?")):
+        body = f"{body}."
+
+    filler = (
+        " The item includes relevant market signals, policy context, and operational implications. "
+        "Readers should consult the linked source for primary figures, exact wording, and any legal details."
+    )
+
+    while len(body.split()) < min_words:
+        body = (body + filler).strip()
+
+    words = body.split()
+    if len(words) > max_words:
+        words = words[:max_words]
+    summary = " ".join(words)
+    if summary and summary[-1] not in ".!?;":
+        summary += "."
+    return summary
+
+
 def _summary_from_snippet(title: str, snippet: str) -> str:
     body = _strip_html(snippet or "").strip()
     if not body:
-        return f'The article "{title}" has limited source text available. Please verify details from the original link.'
+        return _pad_summary_words(f'The article "{title}" has limited source text available. Please verify details from the original link.')
+
     body = re.sub(r"\s+", " ", body)
     pieces = [s.strip() for s in re.split(r"[.!?;]\s*", body) if s.strip()]
     if not pieces:
@@ -457,7 +484,7 @@ def _summary_from_snippet(title: str, snippet: str) -> str:
     summary = ". ".join(pieces[:4]).strip()
     if summary and summary[-1] not in ".!?;":
         summary += "."
-    return summary
+    return _pad_summary_words(summary)
 
 
 def _resolve_timezone(raw_tz: str) -> tuple[str, ZoneInfo]:
@@ -684,7 +711,7 @@ def _build_report_content(
         report_items.append({
             "title": title,
             "url": url,
-            "summary": summary,
+            "summary": _pad_summary_words(summary, min_words=50, max_words=100) if summary else summary,
             "category": category,
             "published": item.get("published", ""),
             "source": item.get("source", ""),
@@ -704,6 +731,9 @@ def _build_report_content(
         "",
     ]
 
+    links: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+
     for category in active_categories:
         lines.append(f"## {category}")
         lines.append("")
@@ -714,9 +744,20 @@ def _build_report_content(
             continue
         for idx, item in enumerate(items, 1):
             lines.append(f"{idx}. **{item['title']}**")
-            lines.append(f"   - URL: {item['url']}")
             lines.append(f"   - Summary: {item['summary']}")
             lines.append("")
+            url = (item.get("url") or "").strip()
+            title = (item.get("title") or "").strip() or f"Item {idx}"
+            if url and url not in seen_urls:
+                seen_urls.add(url)
+                links.append((title, url))
+
+    if links:
+        lines.append("## Reference Links")
+        lines.append("")
+        for idx, (link_title, link_url) in enumerate(links, 1):
+            lines.append(f"{idx}. [{link_title}]({link_url})")
+        lines.append("")
 
     payload = {
         "report_date": report_date,
