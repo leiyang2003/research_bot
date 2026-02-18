@@ -233,8 +233,6 @@ class CompanyResearchSkill:
         os.makedirs(output_dir, exist_ok=True)
 
         safe_company = re.sub(r"[^A-Za-z0-9._-]+", "_", self.company_name).strip("_") or "company"
-        today_str = datetime.now().strftime("%Y%m%d")
-
         # self.report[0] 是总报告头部，其余依次为各维度内容
         header = self.report[0] if self.report else ""
         sections = self.report[1:] if len(self.report) > 1 else []
@@ -249,7 +247,8 @@ class CompanyResearchSkill:
             section_files.append(section_path)
 
         # 2. 生成最终整合报告
-        final_filename = f"{safe_company}_research_{today_str}.md"
+        now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        final_filename = f"{safe_company}_research_{now_str}.md"
         final_path = os.path.join(output_dir, final_filename)
         final_content = "\n\n".join(self.report)
         with open(final_path, "w", encoding="utf-8") as f:

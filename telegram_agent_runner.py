@@ -860,11 +860,11 @@ def _normalize_report_path(raw_path: str, fallback_output_dir: str | None = None
     return ""
 
 
-async def send_report_file(bot, chat_id: int, report_path: str, caption: str = "") -> None:
+async def send_report_file(bot, chat_id: int, report_path: str, caption: str = "") -> bool:
     normalized_report_path = _normalize_report_path(report_path)
     if not normalized_report_path:
         _log(f"send_report_file: report not found for chat {chat_id}: {report_path!r}")
-        return
+        return False
 
     clean_caption = (caption or "").strip()
     if len(clean_caption) > TELEGRAM_MAX_CAPTION_LENGTH:
@@ -881,8 +881,10 @@ async def send_report_file(bot, chat_id: int, report_path: str, caption: str = "
                 ),
                 timeout=TELEGRAM_SEND_TIMEOUT_SEC,
             )
+            return True
     except Exception as e:  # noqa: BLE001
         _log(f"send_report_file failed for chat {chat_id}: {e}")
+        return False
 
 
 def get_state(chat_id: int):
@@ -1706,7 +1708,12 @@ async def _run_company_research_and_send(
             done_msg += f"\nSynced to: {export_ref}"
         if await asyncio.to_thread(_report_email_send, path, "Company research", report_body=report[:3000]):
             done_msg += f"\nEmail sent to: {_email_targets()}"
-    await send_report_file(bot, chat_id, path or "", f"Company research: {company} ({depth})")
+    sent = await send_report_file(bot, chat_id, path or "", f"Company research: {company} ({depth})")
+    if not sent:
+        if path:
+            await send_text_chunked(bot, chat_id, f"Attachment failed. Please check file directly: {path}")
+        else:
+            await send_text_chunked(bot, chat_id, "Attachment failed and no report file path was returned.")
     await send_text_chunked(bot, chat_id, done_msg)
     _append_conversation_log(character_prompt or "", f"[Background company research] {company} ({depth})", done_msg)
 
@@ -1801,7 +1808,12 @@ async def _run_news_summary_and_send(
             done_msg += f"\nSynced to: {export_ref}"
         if await asyncio.to_thread(_report_email_send, path, "News summary", report_body=report[:3000]):
             done_msg += f"\nEmail sent to: {_email_targets()}"
-    await send_report_file(bot, chat_id, path or "", f"News summary: {date_token} ({timezone_label})")
+    sent = await send_report_file(bot, chat_id, path or "", f"News summary: {date_token} ({timezone_label})")
+    if not sent:
+        if path:
+            await send_text_chunked(bot, chat_id, f"Attachment failed. Please check file directly: {path}")
+        else:
+            await send_text_chunked(bot, chat_id, "Attachment failed and no report path was returned.")
     await send_text_chunked(bot, chat_id, done_msg)
     _append_conversation_log(
         character_prompt or "",

@@ -784,7 +784,8 @@ def _ensure_output_dir(output_dir: str) -> str:
 
 def _sanitize_output_path(date_str: str, timezone_label: str, output_dir: str) -> Path:
     safe_tz = _safe_filename(timezone_label.replace("/", "_").lower())
-    filename = f"news_summary_{date_str}_{safe_tz}.md"
+    now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"news_summary_{date_str}_{safe_tz}_{now_str}.md"
     return Path(output_dir) / filename
 
 
