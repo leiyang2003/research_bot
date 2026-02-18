@@ -2,7 +2,7 @@
 name: News Summary
 description: Collect and summarize target-date news across Finance, AI, US-China Relations, and Japan Politics, then output structured JSON.
 script: "news_summary.py"
-scriptArgs: ["--timezone", "{timezone}", "--date", "{date}", "--topics", "{topics}", "--query", "{query}"]
+scriptArgs: ["--timezone", "{timezone}", "--date", "{date}", "--topics", "{topics}", "--query", "{query}", "--output", "{output}"]
 ---
 
 ## Use this when

@@ -617,7 +617,8 @@ def _build_config() -> dict:
         "/clear": "Clear this chat's history and global long-term memory (MEMORY.md, memory/*.md, vector index).",
     }
     if IS_BOT4:
-        commands["/r"] = "Confirm rewritten note and store it in vector memory."
+        commands["/check"] = "Check pending rewritten notes and confirm one by one."
+        commands["/r"] = "Confirm current rewritten note and store it in vector memory."
         commands["/memory"] = "Send today's memory notes (.md files) as attachments."
     else:
         commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
@@ -734,6 +735,30 @@ def _load_states() -> dict:
             mode = v.get("bot4_mode")
             if mode != BOT4_PENDING_MODE:
                 mode = "idle"
+            queue = v.get("bot4_note_queue")
+            normalized_queue: list[dict[str, str]] = []
+            if isinstance(queue, list):
+                for item in queue:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_val = item.get("raw_note")
+                    draft_val = item.get("draft_note")
+                    if not isinstance(raw_val, str):
+                        raw_val = ""
+                    if not isinstance(draft_val, str):
+                        draft_val = ""
+                    raw_val = raw_val.strip()
+                    draft_val = draft_val.strip()
+                    if not raw_val and not draft_val:
+                        continue
+                    normalized_queue.append({"raw_note": raw_val, "draft_note": draft_val})
+                    if len(normalized_queue) >= 64:
+                        break
+
+            if mode == BOT4_PENDING_MODE and normalized_queue:
+                raw_note = normalized_queue[0].get("raw_note", raw_note)
+                draft_note = normalized_queue[0].get("draft_note", draft_note)
+
             if not isinstance(raw_note, str):
                 raw_note = ""
             if not isinstance(draft_note, str):
@@ -746,6 +771,7 @@ def _load_states() -> dict:
                 "bot4_raw_note": raw_note,
                 "bot4_draft_note": draft_note,
                 "bot4_mode": mode,
+                "bot4_note_queue": normalized_queue,
             }
         return out
     except Exception:
@@ -769,6 +795,7 @@ def _save_states() -> None:
                 raw[str(cid)]["bot4_raw_note"] = state.get("bot4_raw_note") or ""
                 raw[str(cid)]["bot4_draft_note"] = state.get("bot4_draft_note") or ""
                 raw[str(cid)]["bot4_mode"] = state.get("bot4_mode") or "idle"
+                raw[str(cid)]["bot4_note_queue"] = state.get("bot4_note_queue") or []
         with open(TELEGRAM_STATES_FILE, "w", encoding="utf-8") as f:
             json.dump(raw, f, ensure_ascii=False, indent=0)
     except Exception:
@@ -873,6 +900,26 @@ def get_state(chat_id: int):
         if not isinstance(user_states[chat_id].get("bot4_raw_note"), str):
             user_states[chat_id]["bot4_raw_note"] = ""
         if not isinstance(user_states[chat_id].get("bot4_draft_note"), str):
+            user_states[chat_id]["bot4_draft_note"] = ""
+        queue = user_states[chat_id].get("bot4_note_queue")
+        if not isinstance(queue, list):
+            queue = []
+            user_states[chat_id]["bot4_note_queue"] = queue
+        sanitized_queue: list[dict[str, str]] = []
+        for item in queue:
+            if not isinstance(item, dict):
+                continue
+            raw_note = item.get("raw_note")
+            draft_note = item.get("draft_note")
+            if not isinstance(raw_note, str) or not isinstance(draft_note, str):
+                continue
+            if not raw_note.strip() and not draft_note.strip():
+                continue
+            sanitized_queue.append({"raw_note": raw_note.strip(), "draft_note": draft_note.strip()})
+        user_states[chat_id]["bot4_note_queue"] = sanitized_queue
+        if user_states[chat_id].get("bot4_mode") == BOT4_PENDING_MODE and not sanitized_queue:
+            user_states[chat_id]["bot4_mode"] = "idle"
+            user_states[chat_id]["bot4_raw_note"] = ""
             user_states[chat_id]["bot4_draft_note"] = ""
     return user_states[chat_id]
 
@@ -1425,13 +1472,25 @@ def _extract_skill_report_and_path(skill_output: str, marker: str) -> tuple[str,
         return "", ""
 
     path = ""
-    path_m = re.search(
-        rf"\[{re.escape(marker)}\]\s*(?:报告已保存至|Saved to)[:：]\s*(.+)",
-        output,
-        flags=re.I,
+    path_patterns = (
+        rf"\[{re.escape(marker)}\]\s*(?:报告已保存至|报告已保存到|Saved to|Saved into|Saved at)[:：]\s*`?([^\r\n`]+)`?",
+        rf"(?:报告已保存至|报告已保存到|Saved to|Saved into|Saved at)[:：]\s*`?([^\r\n`]+)`?",
+        rf"\[{re.escape(marker)}\]\s*REPORT_PATH\s*[:：]\s*`?([^\r\n`]+)`?",
+        r"Saved path[:：]\s*`?([^\r\n`]+)`?",
     )
-    if path_m:
-        path = path_m.group(1).strip()
+    for pat in path_patterns:
+        path_m = re.search(pat, output, flags=re.I)
+        if path_m:
+            path = path_m.group(1).strip()
+            break
+    if not path:
+        for line in output.splitlines():
+            line = line.strip()
+            if line.lower().startswith("saved to") or line.lower().startswith("saved into"):
+                maybe_path = line.split(":", 1)[-1].strip()
+                if maybe_path:
+                    path = maybe_path.strip("`'\"")
+                    break
 
     body_m = re.search(
         rf"\[{re.escape(marker)}\]\s*REPORT_BEGIN\s*(.*?)\s*\[{re.escape(marker)}\]\s*REPORT_END",
@@ -1712,10 +1771,13 @@ async def _run_news_summary_and_send(
     output_dir: str | None = None,
 ) -> None:
     timeout = int(os.environ.get("SKILL_EXEC_TIMEOUT", "900"))
+    args = {"timezone": timezone_label, "date": date_token, "topics": topics, "query": query_text}
+    if output_dir:
+        args["output"] = output_dir
     output = await asyncio.to_thread(
         _cb.execute_skill_script,
         "News Summary",
-        {"timezone": timezone_label, "date": date_token, "topics": topics, "query": query_text},
+        args,
         timeout,
     )
 
@@ -1939,6 +2001,41 @@ def _reset_bot4_pending(state: dict[str, Any]) -> None:
     state["bot4_mode"] = "idle"
     state["bot4_raw_note"] = ""
     state["bot4_draft_note"] = ""
+
+
+def _bot4_pending_queue(state: dict[str, Any]) -> list[dict[str, str]]:
+    raw_queue = state.get("bot4_note_queue") if isinstance(state, dict) else None
+    if not isinstance(raw_queue, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw_queue:
+        if not isinstance(item, dict):
+            continue
+        raw_note = item.get("raw_note")
+        draft_note = item.get("draft_note")
+        if not isinstance(raw_note, str) or not isinstance(draft_note, str):
+            continue
+        raw_note = raw_note.strip()
+        draft_note = draft_note.strip()
+        if not raw_note and not draft_note:
+            continue
+        out.append({"raw_note": raw_note, "draft_note": draft_note})
+    return out
+
+
+def _sync_bot4_active_note(state: dict[str, Any]) -> None:
+    if not isinstance(state, dict):
+        return
+    queue = _bot4_pending_queue(state)
+    state["bot4_note_queue"] = queue
+    if queue:
+        state["bot4_raw_note"] = queue[0].get("raw_note", "")
+        state["bot4_draft_note"] = queue[0].get("draft_note", "")
+        state["bot4_mode"] = BOT4_PENDING_MODE
+    else:
+        state["bot4_raw_note"] = ""
+        state["bot4_draft_note"] = ""
+        state["bot4_mode"] = "idle"
 
 
 def _answer_from_memory_only(question: str, *, xai_key: str = "") -> tuple[str, str]:
@@ -2497,6 +2594,7 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state["bot4_mode"] = "idle"
         state["bot4_raw_note"] = ""
         state["bot4_draft_note"] = ""
+        state["bot4_note_queue"] = []
     _save_states()
 
     mem_err = await asyncio.to_thread(_clear_global_memory)
@@ -2538,19 +2636,76 @@ async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = update.effective_chat.id
     state = get_state(chat_id)
-    draft = (state.get("bot4_draft_note") or "").strip()
+    queue = _bot4_pending_queue(state)
+    if not queue:
+        await send_text_chunked(context.bot, chat_id, "当前没有待确认的草稿。请先发 /check。")
+        return
+    draft = (queue[0].get("draft_note") or "").strip()
     if not draft:
-        await send_text_chunked(context.bot, chat_id, "当前没有待确认的草稿。请先发语音。")
+        await send_text_chunked(context.bot, chat_id, "当前待确认草稿为空，已跳过。")
+        queue.pop(0)
+        state["bot4_note_queue"] = queue
+        _sync_bot4_active_note(state)
+        _save_states()
         return
     success, detail = await asyncio.to_thread(_persist_note_to_memory, draft)
     if not success:
         await send_text_chunked(context.bot, chat_id, f"保存失败：{detail}")
         return
-    _reset_bot4_pending(state)
+    queue.pop(0)
+    state["bot4_note_queue"] = queue
+    _sync_bot4_active_note(state)
     _save_states()
     state["history"] = state.get("history", [])
     _append_conversation_log(state.get("character_prompt", ""), "[save_note]", f"已保存语音草稿：{draft}")
-    await send_text_chunked(context.bot, chat_id, f"已保存到向量数据库：{detail}\n你可继续发送下一条语音，或直接提问（仅基于已保存笔记回答）。")
+    remaining = len(_bot4_pending_queue(state))
+    if remaining:
+        await send_text_chunked(
+            context.bot,
+            chat_id,
+            (
+                f"已保存到向量数据库：{detail}\n"
+                f"还剩 {remaining} 条待确认。\n"
+                "输入 /check 继续下一条。"
+            ),
+        )
+    else:
+        await send_text_chunked(
+            context.bot,
+            chat_id,
+            "已保存到向量数据库。你可继续发送下一条语音，或直接提问（仅基于已保存笔记回答）。",
+        )
+
+
+async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not IS_BOT4:
+        await update.message.reply_text("This command is only available in bot_4.")
+        return
+    chat_id = update.effective_chat.id
+    state = get_state(chat_id)
+    queue = _bot4_pending_queue(state)
+    if not queue:
+        _sync_bot4_active_note(state)
+        _save_states()
+        await send_text_chunked(context.bot, chat_id, "当前没有待确认的语音记录。")
+        return
+
+    _sync_bot4_active_note(state)
+    state["bot4_note_queue"] = queue
+    current = queue[0]
+    _save_states()
+    await send_text_chunked(
+        context.bot,
+        chat_id,
+        (
+            "【待确认】第1条（共 {} 条）\n\n".format(len(queue))
+            + "原文：\n"
+            + (current.get("raw_note") or "")
+            + "\n\n改写：\n"
+            + (current.get("draft_note") or "")
+            + "\n\n如果要修改，直接回复修改要求；满意请回 /r。"
+        ),
+    )
 
 
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2576,19 +2731,25 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if rewrite_err:
             _log(f"bot4 rewrite warning for chat {chat_id}: {rewrite_err}")
             rewritten = rewritten or transcript
-        state["bot4_mode"] = BOT4_PENDING_MODE
-        state["bot4_raw_note"] = transcript
-        state["bot4_draft_note"] = rewritten
+        queue = _bot4_pending_queue(state)
+        queue.append({"raw_note": transcript, "draft_note": rewritten})
+        if len(queue) > 64:
+            queue = queue[-64:]
+        state["bot4_note_queue"] = queue
+        _sync_bot4_active_note(state)
         _save_states()
         if rewrite_err:
-            await send_text_chunked(context.bot, chat_id, "语音转写完成，但改写失败，先按原文显示：\n\n" + transcript)
-        else:
-            msg = (
-                "我先帮你重写了一版：\n\n"
-                f"{rewritten}\n\n"
-                "如果满意请回 /r；如果要继续调整，直接回复你的修改要求。"
+            await send_text_chunked(
+                context.bot,
+                chat_id,
+                f"语音已入队（{len(queue)} 条），如需查看请发送 /check。",
             )
-            await send_text_chunked(context.bot, chat_id, msg)
+        else:
+            await send_text_chunked(
+                context.bot,
+                chat_id,
+                f"语音已入队（{len(queue)} 条），发送 /check 逐条确认。",
+            )
     except Exception as e:
         _log(f"handle_voice_message failed: {e!r}")
         await send_text_chunked(context.bot, chat_id, "处理语音消息失败，请稍后再试。")
@@ -2602,9 +2763,17 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def _handle_bot4_text_query(update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict, user_msg: str):
     if state.get("bot4_mode") == BOT4_PENDING_MODE:
-        revised, err = await asyncio.to_thread(_rewrite_note_with_lm, state.get("bot4_draft_note", ""), instruction=user_msg)
+        queue = _bot4_pending_queue(state)
+        if not queue:
+            state["bot4_note_queue"] = []
+            _sync_bot4_active_note(state)
+            _save_states()
+            return False
+        revised, err = await asyncio.to_thread(_rewrite_note_with_lm, queue[0].get("draft_note", ""), instruction=user_msg)
         if err:
             _log(f"bot4 refine warning for chat {update.effective_chat.id}: {err}")
+        queue[0]["draft_note"] = revised
+        state["bot4_note_queue"] = queue
         state["bot4_draft_note"] = revised
         await send_text_chunked(
             context.bot,
@@ -2855,6 +3024,7 @@ def main():
             app.add_handler(CommandHandler("now", cmd_now))
     app.add_handler(CommandHandler("clear", cmd_clear))
     if IS_BOT4:
+        app.add_handler(CommandHandler("check", cmd_check))
         app.add_handler(CommandHandler("memory", cmd_memory))
         app.add_handler(CommandHandler("r", cmd_confirm))
         app.add_handler(MessageHandler(filters.VOICE, handle_voice_message))
