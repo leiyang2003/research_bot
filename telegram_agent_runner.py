@@ -93,9 +93,24 @@ else:
 
 IS_BOT3 = _bot_id == "bot_3" if _workspace_env else False
 IS_BOT4 = _bot_id == "bot_4" if _workspace_env else False
+IS_BOT_STORY_ENABLED = _bot_id in {"bot_1", "bot_3"} if _workspace_env else False
 BOT4_PENDING_MODE = "awaiting_confirmation"
+BOT1_PROACTIVE_ENABLED = (
+    os.environ.get("BOT1_PROACTIVE_ENABLED", os.environ.get("BOT3_PROACTIVE_ENABLED", "1"))
+    .strip().lower()
+    in ("1", "true", "yes")
+)
 BOT3_PROACTIVE_ENABLED = os.environ.get("BOT3_PROACTIVE_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+BOT1_PROGRESS_HEADER_ENABLED = (
+    os.environ.get("BOT1_PROGRESS_HEADER", os.environ.get("BOT3_PROGRESS_HEADER", "0"))
+    .strip().lower()
+    in ("1", "true", "yes", "on")
+)
 BOT3_PROGRESS_HEADER_ENABLED = os.environ.get("BOT3_PROGRESS_HEADER", "0").strip().lower() in ("1", "true", "yes", "on")
+_STORY_PROACTIVE_ENABLED = BOT1_PROACTIVE_ENABLED if _bot_id == "bot_1" else BOT3_PROACTIVE_ENABLED
+_STORY_PROGRESS_HEADER_ENABLED = (
+    BOT1_PROGRESS_HEADER_ENABLED if _bot_id == "bot_1" else BOT3_PROGRESS_HEADER_ENABLED
+)
 REPORT_EXPORT_MASTER_ENABLED = os.environ.get("REPORT_EXPORT_GIT_ENABLED", None)
 _bot4_state_locks: dict[int, asyncio.Lock] = {}
 
@@ -356,7 +371,58 @@ def _start_bot4_memory_email_scheduler() -> None:
         return
     _bot4_memory_scheduler_started = True
     threading.Thread(target=_run_bot4_memory_email_worker, daemon=True).start()
-BOT3_SCENES = {
+BOT1_SCENES = {
+    "main_hall": {
+        "title": "大院正厅",
+        "summary": "烛光摇晃，檀木屏风映着锦绣屏帘，乔府下人的脚步声在回廊里渐远。",
+        "exits": ["courtyard", "study", "opera_room", "guest_room"],
+        "hooks": ["老爷即将回到厅内", "侍妾传来茶香与新换的绣鞋请求"],
+    },
+    "study": {
+        "title": "静书楼",
+        "summary": "一盏梅花白灯下，琴谱与经卷并列，窗外传来雨声与虫鸣。",
+        "exits": ["main_hall", "back_hall"],
+        "hooks": ["墨香未散却被你一声轻叩打断", "窗边压着一封未署名的书信"],
+    },
+    "courtyard": {
+        "title": "后院庭院",
+        "summary": "石板月影斑驳，桂花香与池水气息混在一起，凉风把绣帘轻轻掀起。",
+        "exits": ["main_hall", "garden_pavilion", "tea_house"],
+        "hooks": ["远处传来伞铃，梅香更浓了", "池边出现一只悄悄靠近的身影"],
+    },
+    "guest_room": {
+        "title": "闺阁客房",
+        "summary": "绣帷半掩，床榻上压着薄软香被，镜前的妆台还留着未干的胭脂。",
+        "exits": ["main_hall", "study"],
+        "hooks": ["你刚走后，她还在镜前整理衣袖", "夜深，屋外有人轻敲了三下厢门"],
+    },
+    "garden_pavilion": {
+        "title": "月廊凉亭",
+        "summary": "桂树下的月廊安静，檀木长凳凉意未退，适合低声私语。",
+        "exits": ["courtyard", "main_hall"],
+        "hooks": ["风停了片刻，只有灯心在跳", "远处传来一段未完的咏叹"],
+    },
+    "opera_room": {
+        "title": "小戏台",
+        "summary": "梨花木桌上摆着折扇与杯盏，旧锣鼓点从楼下缓缓传来。",
+        "exits": ["main_hall", "tea_house"],
+        "hooks": ["锣鼓刚停，曲牌还没散尽", "她递来一杯温酒，你闻到桂花酒香"],
+    },
+    "tea_house": {
+        "title": "内府茶会",
+        "summary": "碧螺春与甜酥点心摆在几案，女仆轻声退场，留下一段可以继续的余温。",
+        "exits": ["courtyard", "main_hall", "opera_room"],
+        "hooks": ["你们说到往事，茶烟又起了一层薄雾", "她忽然停住语气，手指挑起唇边一缕发丝"],
+    },
+    "back_hall": {
+        "title": "偏殿走廊",
+        "summary": "走廊昏黄，红木柱上有旧漆剥落，仆从脚步声近又远。",
+        "exits": ["study", "guest_room"],
+        "hooks": ["前方出现一张纸鸢灯笼", "她在栏杆上停了一下，低头回望你"],
+    },
+}
+
+BOT3_SCENES_FALLBACK = {
     "street": {
         "title": "街道",
         "summary": "夜晚街道有些安静，路灯下能听见远处车声。",
@@ -383,12 +449,26 @@ BOT3_SCENES = {
     },
 }
 
-BOT3_MOVE_KEYWORDS = {
+BOT1_MOVE_KEYWORDS = {
+    "main_hall": ["正厅", "回到正厅", "回乔府", "去大院", "回正屋"],
+    "study": ["去书房", "去静书楼", "看书房", "去内书房"],
+    "courtyard": ["去后院", "去庭院", "回院子", "去后花园"],
+    "guest_room": ["去闺阁", "去客房", "回客房", "去房里", "休息"],
+    "garden_pavilion": ["去凉亭", "去月廊", "去那座亭子", "去院子廊子"],
+    "opera_room": ["去小戏台", "去戏台", "去表演", "听戏"],
+    "tea_house": ["去茶会", "去茶馆", "去内府", "来一壶茶"],
+    "back_hall": ["去偏殿", "走廊", "去走廊", "来会客", "去偏厅"],
+}
+
+BOT3_MOVE_KEYWORDS_FALLBACK = {
     "home": ["回家", "回去", "回到家", "去家里", "回我们家"],
     "cafe": ["去咖啡店", "喝咖啡", "去店里", "找个店坐坐"],
     "park": ["去公园", "散步", "走走", "吹吹风"],
     "street": ["出门", "上街", "回到街上"],
 }
+
+BOT3_SCENES = BOT1_SCENES if _bot_id == "bot_1" else BOT3_SCENES_FALLBACK
+BOT3_MOVE_KEYWORDS = BOT1_MOVE_KEYWORDS if _bot_id == "bot_1" else BOT3_MOVE_KEYWORDS_FALLBACK
 
 
 def _default_story_state() -> dict:
@@ -730,7 +810,7 @@ def _load_states() -> dict:
             last_snap = v.get("last_snap_entry_count")
             if last_snap is not None and not isinstance(last_snap, int):
                 last_snap = None
-            story_state = _sanitize_story_state(v.get("story_state")) if IS_BOT3 else None
+            story_state = _sanitize_story_state(v.get("story_state")) if IS_BOT_STORY_ENABLED else None
             raw_note = v.get("bot4_raw_note")
             draft_note = v.get("bot4_draft_note")
             mode = v.get("bot4_mode")
@@ -790,7 +870,7 @@ def _save_states() -> None:
                 "character_prompt": state.get("character_prompt") or "",
                 "last_snap_entry_count": state.get("last_snap_entry_count"),
             }
-            if IS_BOT3:
+            if IS_BOT_STORY_ENABLED:
                 raw[str(cid)]["story_state"] = _sanitize_story_state(state.get("story_state"))
             if IS_BOT4:
                 raw[str(cid)]["bot4_raw_note"] = state.get("bot4_raw_note") or ""
@@ -893,9 +973,9 @@ def get_state(chat_id: int):
             "history": [],
             "character_prompt": DEFAULT_PERSONA,
             "last_snap_entry_count": None,
-            "story_state": _default_story_state() if IS_BOT3 else None,
+            "story_state": _default_story_state() if IS_BOT_STORY_ENABLED else None,
         }
-    elif IS_BOT3 and not isinstance(user_states[chat_id].get("story_state"), dict):
+    elif IS_BOT_STORY_ENABLED and not isinstance(user_states[chat_id].get("story_state"), dict):
         user_states[chat_id]["story_state"] = _default_story_state()
     if IS_BOT4:
         if not isinstance(user_states[chat_id].get("bot4_mode"), str):
@@ -2610,7 +2690,7 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state["history"] = []
     state["character_prompt"] = DEFAULT_PERSONA
     state["last_snap_entry_count"] = None
-    if IS_BOT3:
+    if IS_BOT_STORY_ENABLED:
         state["story_state"] = _default_story_state()
     if IS_BOT4:
         state["bot4_mode"] = "idle"
@@ -2979,7 +3059,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot3_action_notes: list[str] = []
     bot3_progress_text: str | None = None
 
-    if IS_BOT3 and BOT3_PROACTIVE_ENABLED:
+    if IS_BOT_STORY_ENABLED and _STORY_PROACTIVE_ENABLED:
         story_state = _sanitize_story_state(state.get("story_state"))
         story_state_before = dict(story_state)
         story_state["turn_count"] = int(story_state.get("turn_count", 0)) + 1
@@ -3024,7 +3104,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             last_user, _last_asst = history_for_state[-1]
             history_for_state[-1] = (last_user, full_reply)
 
-    if bot3_progress_text and BOT3_PROGRESS_HEADER_ENABLED:
+    if bot3_progress_text and _STORY_PROGRESS_HEADER_ENABLED:
         if full_reply:
             full_reply = f"{bot3_progress_text}\n\n{full_reply}"
         else:

@@ -13,3 +13,5 @@ venv/
 
 .env.bot_*
 output/
+
+personas/bot_1/OLD
