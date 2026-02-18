@@ -1075,6 +1075,133 @@ def _extract_web_search_query(text: str) -> str:
     return ""
 
 
+def _coerce_max_items(raw: str | int | float | None, default: int = 12, min_value: int = 5, max_value: int = 25) -> int:
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = int(raw)  # type: ignore[arg-type]
+    except Exception:
+        return default
+    if value < min_value:
+        return min_value
+    if value > max_value:
+        return max_value
+    return value
+
+
+async def _handle_skill_invocation_message(
+    bot,
+    chat_id: int,
+    state: dict,
+    user_msg: str,
+) -> bool:
+    if not user_msg:
+        return False
+    if "[[skill:" not in user_msg.lower():
+        return False
+
+    parsed = _cb._parse_skill_invocation(user_msg)
+    if not parsed:
+        return False
+    skill_name, args = parsed
+    if not skill_name:
+        return False
+
+    executable = _cb.get_executable_skills()
+    normalized_skill = skill_name.strip().lower()
+    output_dir = None
+    request = (user_msg or "").strip()
+
+    if normalized_skill == "web search":
+        if "Web Search" not in executable:
+            return False
+        query = (args.get("query") or args.get("q") or "").strip()
+        if not query:
+            query = _extract_web_search_query(user_msg)
+        if not query:
+            await send_text_chunked(
+                bot,
+                chat_id,
+                "I can run web search for you, but I need a query, for example: [[SKILL:Web Search]]query=AI safety[[/SKILL]].",
+            )
+            return True
+        max_items = _coerce_max_items(args.get("max_items"), default=12)
+        output_dir = _resolve_skill_output_dir("web_search")
+        ack = f"Got it. I started a background web search: {query}. You can keep chatting; I will send the report when it is ready."
+        state["history"] = list(state["history"]) + [(user_msg, ack)]
+        _append_conversation_log(state["character_prompt"], user_msg, ack)
+        await send_text_chunked(bot, chat_id, ack)
+        asyncio.create_task(
+            _run_web_search_and_send(
+                bot,
+                chat_id,
+                state["character_prompt"] or "",
+                query,
+                max_items=max_items,
+                output_dir=output_dir,
+            )
+        )
+        return True
+
+    if normalized_skill == "company research":
+        if "Company Research" not in executable:
+            return False
+        company = (args.get("company") or args.get("name") or args.get("query") or "").strip()
+        if not company:
+            await send_text_chunked(
+                bot,
+                chat_id,
+                "I can run company research for you. Please provide a company name, for example: [[SKILL:Company Research]]company=OpenAI[[/SKILL]].",
+            )
+            return True
+        depth = (args.get("depth") or _infer_research_depth(request)).strip() or "standard"
+        output_dir = _resolve_skill_output_dir("company_research")
+        ack = f"Got it. I started a background company report for {company} ({depth}). You can keep chatting; I will send the report when it is ready."
+        state["history"] = list(state["history"]) + [(user_msg, ack)]
+        _append_conversation_log(state["character_prompt"], user_msg, ack)
+        await send_text_chunked(bot, chat_id, ack)
+        asyncio.create_task(
+            _run_company_research_and_send(bot, chat_id, state["character_prompt"] or "", company, depth, output_dir=output_dir)
+        )
+        return True
+
+    if normalized_skill == "public financial analysis":
+        if "Public Financial Analysis" not in executable:
+            return False
+        company = (args.get("company") or args.get("name") or args.get("query") or "").strip()
+        if not company:
+            await send_text_chunked(
+                bot,
+                chat_id,
+                "I can run this in background. Please share a public company (ticker or company name).",
+            )
+            return True
+        depth = (args.get("depth") or _infer_research_depth(request)).strip() or "standard"
+        output_dir = _resolve_skill_output_dir("public_financial_analysis")
+        request_text = (args.get("request") or request).strip()
+        ack = (
+            f"Got it. I started a background public financial analysis for {company} ({depth}). "
+            "You can keep chatting; I will send the report when it is ready."
+        )
+        state["history"] = list(state["history"]) + [(user_msg, ack)]
+        _append_conversation_log(state["character_prompt"], user_msg, ack)
+        await send_text_chunked(bot, chat_id, ack)
+        asyncio.create_task(
+            _run_public_financial_analysis_and_send(
+                bot,
+                chat_id,
+                state["character_prompt"] or "",
+                company,
+                depth,
+                request_text,
+                output_dir,
+            )
+        )
+        return True
+
+    return False
+
+
 def _extract_news_summary_request(text: str) -> tuple[str, str, str]:
     """Parse timezone/date/topic hints from user text."""
     tz_alias = {
@@ -1553,13 +1680,16 @@ async def _run_web_search_and_send(
     chat_id: int,
     character_prompt: str,
     query: str,
+    max_items: int = 12,
+    output_dir: str | None = None,
 ) -> None:
     timeout = int(os.environ.get("SKILL_EXEC_TIMEOUT", "900"))
-    output_dir = _resolve_skill_output_dir("web_search")
+    max_items = max(6, _safe_int(str(max_items), 12))
+    output_dir = output_dir or _resolve_skill_output_dir("web_search")
     output = await asyncio.to_thread(
         _cb.execute_skill_script,
         "Web Search",
-        {"query": query, "output_dir": output_dir, "max_items": "12"},
+        {"query": query, "output_dir": output_dir, "max_items": str(max_items)},
         timeout,
     )
 
@@ -2364,6 +2494,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if IS_BOT4 and await _handle_bot4_text_query(update, context, state, user_msg):
         return
 
+    if enable_skill_exec and await _handle_skill_invocation_message(context.bot, chat_id, state, user_msg):
+        _save_states()
+        return
+
     if enable_skill_exec and _is_news_summary_intent(user_msg):
         executable = _cb.get_executable_skills()
         if "News Summary" in executable:
@@ -2404,7 +2538,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "I can run this in background. Please share a public company (ticker or company name).",
                 )
                 return
-            output_dir = _resolve_skill_output_dir("Financail_analysis")
+            output_dir = _resolve_skill_output_dir("public_financial_analysis")
             ack = (
                 f"Got it. I started a background public financial analysis for {company} ({depth}). "
                 "You can keep chatting; I will send the report when it is ready."
@@ -2429,6 +2563,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if enable_skill_exec and _is_web_search_intent(user_msg):
         executable = _cb.get_executable_skills()
         if "Web Search" in executable:
+            web_output_dir = _resolve_skill_output_dir("web_search")
             query = _extract_web_search_query(user_msg)
             if not query:
                 await send_text_chunked(
@@ -2451,6 +2586,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     chat_id,
                     state["character_prompt"] or "",
                     query,
+                    output_dir=web_output_dir,
                 )
             )
             return
@@ -2524,7 +2660,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         xai_api_key=os.environ.get("XAI_API_KEY", ""),
         use_memory=True,
         use_vector_search=use_vector,
-        enable_skill_exec=enable_skill_exec,
+        enable_skill_exec=False,
     ):
         if h:
             pairs = _history_to_tuples(h)
