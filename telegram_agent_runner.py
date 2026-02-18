@@ -1760,7 +1760,12 @@ async def _run_public_financial_analysis_and_send(
             done_msg += f"\nSynced to: {export_ref}"
         if await asyncio.to_thread(_report_email_send, path, "Public financial analysis", report_body=report[:3000]):
             done_msg += f"\nEmail sent to: {_email_targets()}"
-    await send_report_file(bot, chat_id, path or "", f"Public financial analysis: {company} ({depth})")
+    sent = await send_report_file(bot, chat_id, path or "", f"Public financial analysis: {company} ({depth})")
+    if not sent:
+        if path:
+            await send_text_chunked(bot, chat_id, f"Attachment failed. Please check file directly: {path}")
+        else:
+            await send_text_chunked(bot, chat_id, "Attachment failed and no report path was returned.")
     await send_text_chunked(bot, chat_id, done_msg)
     _append_conversation_log(character_prompt or "", f"[Background public financial analysis] {company} ({depth})", done_msg)
 
@@ -1858,7 +1863,12 @@ async def _run_web_search_and_send(
             done_msg += f"\nSynced to: {export_ref}"
         if await asyncio.to_thread(_report_email_send, path, "Web search", report_body=report[:3000]):
             done_msg += f"\nEmail sent to: {_email_targets()}"
-    await send_report_file(bot, chat_id, path or "", f"Web search: {query}")
+    sent = await send_report_file(bot, chat_id, path or "", f"Web search: {query}")
+    if not sent:
+        if path:
+            await send_text_chunked(bot, chat_id, f"Attachment failed. Please check file directly: {path}")
+        else:
+            await send_text_chunked(bot, chat_id, "Attachment failed and no report path was returned.")
     await send_text_chunked(bot, chat_id, done_msg)
     _append_conversation_log(character_prompt or "", f"[Background web search] {query}", done_msg)
 
