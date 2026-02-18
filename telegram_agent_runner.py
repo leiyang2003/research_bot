@@ -97,6 +97,7 @@ BOT4_PENDING_MODE = "awaiting_confirmation"
 BOT3_PROACTIVE_ENABLED = os.environ.get("BOT3_PROACTIVE_ENABLED", "1").strip().lower() in ("1", "true", "yes")
 BOT3_PROGRESS_HEADER_ENABLED = os.environ.get("BOT3_PROGRESS_HEADER", "0").strip().lower() in ("1", "true", "yes", "on")
 REPORT_EXPORT_MASTER_ENABLED = os.environ.get("REPORT_EXPORT_GIT_ENABLED", None)
+_bot4_state_locks: dict[int, asyncio.Lock] = {}
 
 
 def _is_truthy_env(value: str | None) -> bool:
@@ -899,8 +900,8 @@ def get_state(chat_id: int):
             user_states[chat_id]["bot4_mode"] = "idle"
         if not isinstance(user_states[chat_id].get("bot4_raw_note"), str):
             user_states[chat_id]["bot4_raw_note"] = ""
-        if not isinstance(user_states[chat_id].get("bot4_draft_note"), str):
-            user_states[chat_id]["bot4_draft_note"] = ""
+    if not isinstance(user_states[chat_id].get("bot4_draft_note"), str):
+        user_states[chat_id]["bot4_draft_note"] = ""
         queue = user_states[chat_id].get("bot4_note_queue")
         if not isinstance(queue, list):
             queue = []
@@ -922,6 +923,14 @@ def get_state(chat_id: int):
             user_states[chat_id]["bot4_raw_note"] = ""
             user_states[chat_id]["bot4_draft_note"] = ""
     return user_states[chat_id]
+
+
+def _get_bot4_lock(chat_id: int) -> asyncio.Lock:
+    lock = _bot4_state_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _bot4_state_locks[chat_id] = lock
+    return lock
 
 
 def _is_company_research_intent(text: str) -> bool:
@@ -2618,27 +2627,28 @@ async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("This command is only available in bot_4.")
         return
     chat_id = update.effective_chat.id
-    state = get_state(chat_id)
-    queue = _bot4_pending_queue(state)
-    if not queue:
-        await send_text_chunked(context.bot, chat_id, "当前没有待确认的草稿。请先发 /check。")
-        return
-    draft = (queue[0].get("draft_note") or "").strip()
-    if not draft:
-        await send_text_chunked(context.bot, chat_id, "当前待确认草稿为空，已跳过。")
+    async with _get_bot4_lock(chat_id):
+        state = get_state(chat_id)
+        queue = _bot4_pending_queue(state)
+        if not queue:
+            await send_text_chunked(context.bot, chat_id, "当前没有待确认的草稿。请先发 /check。")
+            return
+        draft = (queue[0].get("draft_note") or "").strip()
+        if not draft:
+            await send_text_chunked(context.bot, chat_id, "当前待确认草稿为空，已跳过。")
+            queue.pop(0)
+            state["bot4_note_queue"] = queue
+            _sync_bot4_active_note(state)
+            _save_states()
+            return
+        success, detail = await asyncio.to_thread(_persist_note_to_memory, draft)
+        if not success:
+            await send_text_chunked(context.bot, chat_id, f"保存失败：{detail}")
+            return
         queue.pop(0)
         state["bot4_note_queue"] = queue
         _sync_bot4_active_note(state)
         _save_states()
-        return
-    success, detail = await asyncio.to_thread(_persist_note_to_memory, draft)
-    if not success:
-        await send_text_chunked(context.bot, chat_id, f"保存失败：{detail}")
-        return
-    queue.pop(0)
-    state["bot4_note_queue"] = queue
-    _sync_bot4_active_note(state)
-    _save_states()
     state["history"] = state.get("history", [])
     _append_conversation_log(state.get("character_prompt", ""), "[save_note]", f"已保存语音草稿：{draft}")
     remaining = len(_bot4_pending_queue(state))
@@ -2665,30 +2675,31 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("This command is only available in bot_4.")
         return
     chat_id = update.effective_chat.id
-    state = get_state(chat_id)
-    queue = _bot4_pending_queue(state)
-    if not queue:
-        _sync_bot4_active_note(state)
-        _save_states()
-        await send_text_chunked(context.bot, chat_id, "当前没有待确认的语音记录。")
-        return
+    async with _get_bot4_lock(chat_id):
+        state = get_state(chat_id)
+        queue = _bot4_pending_queue(state)
+        if not queue:
+            _sync_bot4_active_note(state)
+            _save_states()
+            await send_text_chunked(context.bot, chat_id, "当前没有待确认的语音记录。")
+            return
 
-    _sync_bot4_active_note(state)
-    state["bot4_note_queue"] = queue
-    current = queue[0]
-    _save_states()
-    await send_text_chunked(
-        context.bot,
-        chat_id,
-        (
-            "【待确认】第1条（共 {} 条）\n\n".format(len(queue))
-            + "原文：\n"
-            + (current.get("raw_note") or "")
-            + "\n\n改写：\n"
-            + (current.get("draft_note") or "")
-            + "\n\n如果要修改，直接回复修改要求；满意请回 /r。"
-        ),
-    )
+        _sync_bot4_active_note(state)
+        state["bot4_note_queue"] = queue
+        current = queue[0]
+        _save_states()
+        await send_text_chunked(
+            context.bot,
+            chat_id,
+            (
+                "【待确认】第1条（共 {} 条）\n\n".format(len(queue))
+                + "原文：\n"
+                + (current.get("raw_note") or "")
+                + "\n\n改写：\n"
+                + (current.get("draft_note") or "")
+                + "\n\n如果要修改，直接回复修改要求；满意请回 /r。"
+            ),
+        )
 
 
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2698,7 +2709,6 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
     if not update.message or not update.message.voice:
         return
     chat_id = update.effective_chat.id
-    state = get_state(chat_id)
     await context.bot.send_chat_action(chat_id, "typing")
     tmp_path = None
     try:
@@ -2714,24 +2724,27 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if rewrite_err:
             _log(f"bot4 rewrite warning for chat {chat_id}: {rewrite_err}")
             rewritten = rewritten or transcript
-        queue = _bot4_pending_queue(state)
-        queue.append({"raw_note": transcript, "draft_note": rewritten})
-        if len(queue) > 64:
-            queue = queue[-64:]
-        state["bot4_note_queue"] = queue
-        _sync_bot4_active_note(state)
-        _save_states()
+        async with _get_bot4_lock(chat_id):
+            state = get_state(chat_id)
+            queue = _bot4_pending_queue(state)
+            queue.append({"raw_note": transcript, "draft_note": rewritten})
+            if len(queue) > 64:
+                queue = queue[-64:]
+            state["bot4_note_queue"] = queue
+            _sync_bot4_active_note(state)
+            _save_states()
+            queue_len = len(queue)
         if rewrite_err:
             await send_text_chunked(
                 context.bot,
                 chat_id,
-                f"语音已入队（{len(queue)} 条），如需查看请发送 /check。",
+                f"语音已入队（{queue_len} 条），如需查看请发送 /check。",
             )
         else:
             await send_text_chunked(
                 context.bot,
                 chat_id,
-                f"语音已入队（{len(queue)} 条），发送 /check 逐条确认。",
+                f"语音已入队（{queue_len} 条），发送 /check 逐条确认。",
             )
     except Exception as e:
         _log(f"handle_voice_message failed: {e!r}")
@@ -2746,26 +2759,30 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def _handle_bot4_text_query(update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict, user_msg: str):
     if state.get("bot4_mode") == BOT4_PENDING_MODE:
-        queue = _bot4_pending_queue(state)
-        if not queue:
-            state["bot4_note_queue"] = []
+        chat_id = update.effective_chat.id
+        async with _get_bot4_lock(chat_id):
+            state = get_state(chat_id)
+            queue = _bot4_pending_queue(state)
+            if not queue:
+                state["bot4_note_queue"] = []
+                _sync_bot4_active_note(state)
+                _save_states()
+                return False
+            revised, err = await asyncio.to_thread(_rewrite_note_with_lm, queue[0].get("draft_note", ""), instruction=user_msg)
+            if err:
+                _log(f"bot4 refine warning for chat {chat_id}: {err}")
+            queue[0]["draft_note"] = revised
+            state["bot4_note_queue"] = queue
+            state["bot4_draft_note"] = revised
             _sync_bot4_active_note(state)
             _save_states()
-            return False
-        revised, err = await asyncio.to_thread(_rewrite_note_with_lm, queue[0].get("draft_note", ""), instruction=user_msg)
-        if err:
-            _log(f"bot4 refine warning for chat {update.effective_chat.id}: {err}")
-        queue[0]["draft_note"] = revised
-        state["bot4_note_queue"] = queue
-        state["bot4_draft_note"] = revised
         await send_text_chunked(
             context.bot,
-            update.effective_chat.id,
+            chat_id,
             "已按你的要求更新：\n\n"
             f"{revised}\n\n"
             "如果满意请回 /r；如需进一步修改继续发你的要求。",
         )
-        _save_states()
         return True
 
     answer, err = await asyncio.to_thread(_answer_from_memory_only, user_msg, xai_key=(os.environ.get("XAI_API_KEY") or "").strip())
