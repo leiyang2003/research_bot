@@ -808,8 +808,34 @@ async def send_text_chunked(bot, chat_id: int, text: str) -> None:
             return
 
 
+def _normalize_report_path(raw_path: str, fallback_output_dir: str | None = None) -> str:
+    candidate = (raw_path or "").strip().strip("`'\"")
+    if not candidate:
+        return ""
+
+    candidates: list[str] = [os.path.normpath(candidate)]
+    if not os.path.isabs(candidate):
+        candidates.append(os.path.normpath(os.path.join(os.getcwd(), candidate)))
+        if fallback_output_dir:
+            candidates.append(os.path.normpath(os.path.join(fallback_output_dir, candidate)))
+
+    for path_text in candidates:
+        try:
+            path_obj = Path(path_text)
+            if path_obj.is_file():
+                try:
+                    return str(path_obj.resolve())
+                except Exception:
+                    return str(path_obj)
+        except Exception:
+            continue
+    return ""
+
+
 async def send_report_file(bot, chat_id: int, report_path: str, caption: str = "") -> None:
-    if not report_path or not os.path.isfile(report_path):
+    normalized_report_path = _normalize_report_path(report_path)
+    if not normalized_report_path:
+        _log(f"send_report_file: report not found for chat {chat_id}: {report_path!r}")
         return
 
     clean_caption = (caption or "").strip()
@@ -817,12 +843,12 @@ async def send_report_file(bot, chat_id: int, report_path: str, caption: str = "
         clean_caption = clean_caption[:TELEGRAM_MAX_CAPTION_LENGTH]
 
     try:
-        with open(report_path, "rb") as f:
+        with open(normalized_report_path, "rb") as f:
             await asyncio.wait_for(
                 bot.send_document(
                     chat_id=chat_id,
                     document=f,
-                    filename=os.path.basename(report_path),
+                    filename=os.path.basename(normalized_report_path),
                     caption=clean_caption,
                 ),
                 timeout=TELEGRAM_SEND_TIMEOUT_SEC,
@@ -1459,8 +1485,9 @@ def _extract_report_and_path(
     if not output or not marker:
         return "", ""
     report, path = _extract_skill_report_and_path(output, marker)
-    if path and os.path.isfile(path):
-        return report, path
+    normalized_path = _normalize_report_path(path, fallback_output_dir=output_dir)
+    if normalized_path:
+        return report, normalized_path
     fallback_path = _latest_markdown_report(output_dir, filename_contains=marker)
     return report, fallback_path
 
@@ -1468,23 +1495,25 @@ def _extract_report_and_path(
 def _resolve_skill_output_dir(feature_dir: str) -> str:
     explicit_root = (os.environ.get("REPORTS_ROOT") or "").strip()
     if explicit_root:
-        return os.path.normpath(os.path.join(os.path.expanduser(explicit_root), feature_dir))
-
-    workspace = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
-    if workspace:
-        base_dir = Path(workspace)
+        base_dir = Path(explicit_root).expanduser()
     else:
-        workspace_dir = getattr(_cb, "WORKSPACE_DIR", None)
-        base_dir = Path(workspace_dir) if workspace_dir else Path(".")
+        workspace = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
+        if workspace:
+            base_dir = Path(workspace)
+        else:
+            workspace_dir = getattr(_cb, "WORKSPACE_DIR", None)
+            base_dir = Path(workspace_dir) if workspace_dir else Path(".")
 
-    reports_root = base_dir / "reports"
-    if reports_root.is_dir():
-        return os.path.normpath(str(reports_root / feature_dir))
-    if reports_root.is_symlink():
-        fallback_root = base_dir / "runtime_reports"
-        return os.path.normpath(str(fallback_root / feature_dir))
-
-    return os.path.normpath(str(reports_root / feature_dir))
+    try:
+        reports_root = base_dir / "reports"
+        if reports_root.is_dir():
+            return str((reports_root / feature_dir).resolve())
+        if reports_root.is_symlink():
+            return str((base_dir / "runtime_reports" / feature_dir).resolve())
+        return str((base_dir / "reports" / feature_dir).resolve())
+    except Exception:
+        fallback_base = base_dir if "base_dir" in locals() and isinstance(base_dir, Path) else Path(os.getcwd())
+        return str((fallback_base / feature_dir).resolve())
 
 
 def _export_report_path(saved_path: str, feature: str) -> str:
