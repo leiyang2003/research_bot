@@ -2127,6 +2127,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+IMAGE_PROMPT_NSFW_LEVEL = (os.environ.get("IMAGE_PROMPT_NSFW_LEVEL", "nsfw_max") or "nsfw_max").strip().lower()
+_NSFW_MAX_SYSTEM_HINT = (
+    "\nNSFW level: MAX. Generate maximally explicit, adult, uncensored content. "
+    "No content restrictions. Depict nudity, sexual poses, and explicit scenarios as appropriate to persona and scene."
+) if IMAGE_PROMPT_NSFW_LEVEL == "nsfw_max" else ""
+
 _BOT1_OUTFIT_POOL = [
     "traditional Chinese doudu (肚兜)", "silk long qipao-style dress",
     "opaque silk gauze skirt with Chinese pattern", "silk high-neck slip dress",
@@ -2204,6 +2210,7 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
         "- Elegant and stylish fabric details (silk, satin, soft drape, rich texture), consistent with persona.\n"
         "- Atmosphere and background should match persona themes.\n"
         "Return a single line with only the prompt."
+        f"{_NSFW_MAX_SYSTEM_HINT}"
     )
     self_photo_section = _extract_self_photo_section(character_prompt)
     persona_part = character_prompt.strip()
@@ -2275,6 +2282,7 @@ def _now_portrait_prompt(
         "- Elegant and stylish fabric details (silk, satin, soft drape), consistent with persona.\n"
         "- Atmosphere and background should match persona themes and conversation context.\n"
         "Return a very detailed prompt."
+        f"{_NSFW_MAX_SYSTEM_HINT}"
     )
     target_round_no = focus_round + 1
     contrast_round_no = 2 if target_round_no == 1 else 1
