@@ -618,6 +618,7 @@ def _build_config() -> dict:
     }
     if IS_BOT4:
         commands["/r"] = "Confirm rewritten note and store it in vector memory."
+        commands["/memory"] = "Send today's memory notes (.md files) as attachments."
     else:
         commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
         if _bot_id in {"bot_1", "bot_3"}:
@@ -1415,12 +1416,53 @@ def _extract_skill_report_and_path(skill_output: str, marker: str) -> tuple[str,
     return report, path
 
 
-def _extract_report_and_path(skill_output: str) -> tuple[str, str]:
+def _latest_markdown_report(output_dir: str | None, *, filename_contains: str = "") -> str:
+    if not output_dir or not os.path.isdir(output_dir):
+        return ""
+    try:
+        primary_candidates: list[tuple[float, str]] = []
+        fallback_candidates: list[tuple[float, str]] = []
+        target = filename_contains.lower() if filename_contains else ""
+        for name in os.listdir(output_dir):
+            if not name.lower().endswith(".md"):
+                continue
+            full_path = os.path.join(output_dir, name)
+            if not os.path.isfile(full_path):
+                continue
+            try:
+                mtime = os.path.getmtime(full_path)
+            except OSError:
+                continue
+            candidate = (mtime, full_path)
+            if target and target in name.lower():
+                primary_candidates.append(candidate)
+            else:
+                fallback_candidates.append(candidate)
+        if target and primary_candidates:
+            primary_candidates.sort(reverse=True, key=lambda x: x[0])
+            return primary_candidates[0][1]
+        if fallback_candidates:
+            fallback_candidates.sort(reverse=True, key=lambda x: x[0])
+            return fallback_candidates[0][1]
+        return ""
+    except Exception:
+        return ""
+
+
+def _extract_report_and_path(
+    skill_output: str,
+    marker: str,
+    output_dir: str | None = None,
+) -> tuple[str, str]:
     # Backward compatible helper used by existing company-research flow.
     output = (skill_output or "").strip()
-    if not output:
+    if not output or not marker:
         return "", ""
-    return _extract_skill_report_and_path(output, "company_research")
+    report, path = _extract_skill_report_and_path(output, marker)
+    if path and os.path.isfile(path):
+        return report, path
+    fallback_path = _latest_markdown_report(output_dir, filename_contains=marker)
+    return report, fallback_path
 
 
 def _resolve_skill_output_dir(feature_dir: str) -> str:
@@ -1558,7 +1600,7 @@ async def _run_company_research_and_send(
         _append_conversation_log(character_prompt or "", f"[Background company research] {company} ({depth})", output[:2000])
         return
 
-    report, path = _extract_report_and_path(output)
+    report, path = _extract_report_and_path(output, "company_research", output_dir=output_dir)
     done_msg = f"Company report is ready for {company} ({depth})."
     if path:
         done_msg += f"\nSaved to: {path}"
@@ -1607,7 +1649,11 @@ async def _run_public_financial_analysis_and_send(
         _append_conversation_log(character_prompt or "", f"[Background public financial analysis] {company} ({depth})", output[:2000])
         return
 
-    report, path = _extract_skill_report_and_path(output, "public_financial_analysis")
+    report, path = _extract_report_and_path(
+        output,
+        "public_financial_analysis",
+        output_dir=output_dir,
+    )
     done_msg = f"Public financial analysis is ready for {company} ({depth})."
     if path:
         done_msg += f"\nSaved to: {path}"
@@ -1634,6 +1680,7 @@ async def _run_news_summary_and_send(
     date_token: str,
     topics: str,
     query_text: str,
+    output_dir: str | None = None,
 ) -> None:
     timeout = int(os.environ.get("SKILL_EXEC_TIMEOUT", "900"))
     output = await asyncio.to_thread(
@@ -1656,7 +1703,7 @@ async def _run_news_summary_and_send(
         )
         return
 
-    report, path = _extract_skill_report_and_path(output, "news_summary")
+    report, path = _extract_report_and_path(output, "news_summary", output_dir=output_dir)
     done_msg = f"News summary is ready for {date_token} ({timezone_label})."
     if path:
         done_msg += f"\nSaved to: {path}"
@@ -1702,7 +1749,7 @@ async def _run_web_search_and_send(
         _append_conversation_log(character_prompt or "", f"[Background web search] {query}", output[:2000])
         return
 
-    report, path = _extract_skill_report_and_path(output, "web_search")
+    report, path = _extract_report_and_path(output, "web_search", output_dir=output_dir)
     done_msg = f"Web search report is ready: {query}"
     if path:
         done_msg += f"\nSaved to: {path}"
@@ -1942,8 +1989,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 _BOT1_OUTFIT_POOL = [
     "traditional Chinese doudu (肚兜)", "silk long qipao-style dress",
-    "sheer gauze skirt with Chinese pattern", "silk low-cut slip dress",
-    "wet sheer lingerie", "semi-transparent silk robe",
+    "opaque silk gauze skirt with Chinese pattern", "silk high-neck slip dress",
+    "elegant silk wrap", "soft silk robe",
     "silk short skirt with floral embroidery", "only hands/angle covering",
 ]
 _BOT1_COLOR_POOL = [
@@ -1954,7 +2001,7 @@ _BOT1_COLOR_POOL = [
 _BOT3_OUTFIT_POOL = [
     "silk long dress", "lace lingerie slip dress",
     "elegant beautiful japanese kimono", "semi-transparent lingerie",
-    "silk low-cut camisole", "satin robe",
+    "silk camisole with modest neckline", "satin robe",
     "crop top and mini skirt", "only hands/angle covering",
 ]
 _BOT3_COLOR_POOL = [
@@ -2068,13 +2115,17 @@ def _now_portrait_prompt(
     last_2_rounds: list[tuple[str, str]],
     chat_backend: str = "grok",
     xai_key: str = "",
+    selected_round: int = 0,
     variant_hint: str = "",
 ) -> tuple[str, str]:
-    """Generate image prompt from persona + last 2 rounds of conversation. No outfit/color/location."""
+    """Generate image prompt from persona + selected conversation round. No outfit/color/location."""
     if not (character_prompt or "").strip():
         return "", "No character prompt."
     if not last_2_rounds:
         return "", "No conversation yet. Chat at least 2 turns first."
+    if len(last_2_rounds) < 2:
+        return "", "No enough conversation context for now. Need at least 2 turns."
+    focus_round = max(0, min(int(selected_round), len(last_2_rounds) - 1))
     system = (
         "You are an image prompt writer for high-quality character scene generation.\n"
         "Create one English prompt for xAI Imagine.\n"
@@ -2085,17 +2136,33 @@ def _now_portrait_prompt(
         "- Atmosphere and background should match persona themes and conversation context.\n"
         "Return a very detailed prompt."
     )
-    rounds_text = ""
-    for i, (u, a) in enumerate(last_2_rounds, 1):
-        rounds_text += f"Round {i}:\nUser: {u or ''}\nAssistant: {a or ''}\n\n"
+    target_round_no = focus_round + 1
+    contrast_round_no = 2 if target_round_no == 1 else 1
+    target_round_u, target_round_a = last_2_rounds[focus_round]
+    contrast_round_u, contrast_round_a = last_2_rounds[contrast_round_no - 1]
+    target_round_text = (
+        f"Round {target_round_no}:\n"
+        f"User: {target_round_u or ''}\n"
+        f"Assistant: {target_round_a or ''}\n\n"
+    )
+    contrast_round_text = (
+        f"Round {contrast_round_no}:\n"
+        f"User: {contrast_round_u or ''}\n"
+        f"Assistant: {contrast_round_a or ''}\n\n"
+    )
     variant_part = f"{variant_hint}\n\n" if variant_hint else ""
     user = (
         f"{variant_part}"
-        "Based on the persona and the last 2 rounds of conversation below, generate a sexy explicit and beautiful portrait prompt that captures the current moment/scene.\n\n"
+        f"Build one portrait prompt for this single image only.\n"
+        f"Focus on Round {target_round_no} and make this image clearly different from Round {contrast_round_no}.\n"
+        "Use the selected round's scene, character position, and action; do not mirror the same composition as the contrast round.\n\n"
+        "Based on the persona and the selected round below, generate a sexy explicit and beautiful portrait prompt that captures that moment.\n\n"
         "Persona:\n"
         f"{character_prompt.strip()}\n\n"
-        "Last 2 rounds of conversation:\n"
-        f"{rounds_text.strip()}\n\n"
+        "Selected round:\n"
+        f"{target_round_text.strip()}\n\n"
+        "Contrast reference (for style and difference only):\n"
+        f"{contrast_round_text.strip()}\n\n"
     )
     try:
         prompt, err = _dp._chat_with_fallback(
@@ -2129,8 +2196,24 @@ def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, st
 
     paths = []
     for i in range(2):
-        variant_hint = "For the first image, focus on one distinct moment." if i == 0 else "For the second image, depict a different moment or perspective from the conversation."
-        prompt, err = _now_portrait_prompt(character_prompt, last_2_rounds, chat_backend, xai_key, variant_hint)
+        if i == 0:
+            variant_hint = (
+                "Use Round 1 as a wide establishing shot with a distinct pose and expression. "
+                "Show different camera framing and body action than image 2."
+            )
+        else:
+            variant_hint = (
+                "Use Round 2 as a close, emotionally different shot with a distinct pose and action. "
+                "Framing and action must clearly differ from image 1."
+            )
+        prompt, err = _now_portrait_prompt(
+            character_prompt,
+            last_2_rounds,
+            chat_backend,
+            xai_key,
+            selected_round=i,
+            variant_hint=variant_hint,
+        )
         if err:
             return [], err
         try:
@@ -2355,6 +2438,21 @@ def _clear_current_bot_snap_artifacts() -> str:
         return str(e)
 
 
+def _get_today_bot4_memory_files() -> list[str]:
+    workspace = getattr(_cb, "WORKSPACE_DIR", None)
+    if not workspace:
+        return []
+    today = datetime.now().strftime("%Y-%m-%d")
+    memory_dir = Path(workspace) / "memory"
+    if not memory_dir.is_dir():
+        return []
+    files = []
+    for p in sorted(memory_dir.glob("*.md"), reverse=True):
+        if p.is_file() and p.name.startswith(today):
+            files.append(str(p))
+    return files
+
+
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Clear this chat's history and global long-term memory."""
     chat_id = update.effective_chat.id
@@ -2382,6 +2480,27 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         _log(f"/clear completed for chat {chat_id}")
         await send_text_chunked(context.bot, chat_id, "已清空本对话历史、长期记忆与剧情上下文。")
+
+
+async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not IS_BOT4:
+        await update.message.reply_text("This command is only available in bot_4.")
+        return
+    chat_id = update.effective_chat.id
+    memory_files = await asyncio.to_thread(_get_today_bot4_memory_files)
+    if not memory_files:
+        await send_text_chunked(context.bot, chat_id, "今天还没有记录到本地 .md 记要。")
+        return
+
+    sent = 0
+    for memory_file in memory_files:
+        if os.path.isfile(memory_file):
+            sent += 1
+            await send_report_file(context.bot, chat_id, memory_file, f"bot4 memory: {os.path.basename(memory_file)}")
+    if sent == 0:
+        await send_text_chunked(context.bot, chat_id, "今天没有可发送的记录文件。")
+    else:
+        await send_text_chunked(context.bot, chat_id, f"已发送今日记要文件（{sent}）")
 
 
 async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2522,6 +2641,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     date_token,
                     topics,
                     user_msg,
+                    _resolve_skill_output_dir("news_summary"),
                 )
             )
             return
@@ -2706,6 +2826,7 @@ def main():
             app.add_handler(CommandHandler("now", cmd_now))
     app.add_handler(CommandHandler("clear", cmd_clear))
     if IS_BOT4:
+        app.add_handler(CommandHandler("memory", cmd_memory))
         app.add_handler(CommandHandler("r", cmd_confirm))
         app.add_handler(MessageHandler(filters.VOICE, handle_voice_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))

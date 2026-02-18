@@ -321,6 +321,88 @@ SNAP_IMAGE_STYLE = (
 )
 XAI_IMAGINE_URL = "https://api.x.ai/v1/images/generations"
 XAI_IMAGINE_MODEL = "grok-imagine-image"
+_CHINESE_TRADITIONAL_GARMENT_KEYWORDS = (
+    "qipao",
+    "cheongsam",
+    "旗袍",
+    "汉服",
+    "肚兜",
+    "中式",
+    "中国风格",
+    "汉元素",
+    "中国风",
+    "古装",
+    "汉装",
+    "唐装",
+    "唐风",
+    "changshan",
+    "tangzhuang",
+    "hanfu",
+    "cheongsam dress",
+    "chinese qipao",
+    "qipao-style",
+    "doudu",
+    "traditional chinese",
+    "traditional chinese dress",
+    "chinese dress",
+    "imperial gown",
+    "imperial costume",
+)
+_CHINESE_TRADITIONAL_IMAGE_COVER_CONSTRAINT = (
+    "If the character is wearing qipao/cheongsam/hanfu/古装/传统中式服饰 in this scene, "
+    "the chest must stay fully covered: no cleavage, no exposed breasts, no explicit cleavage emphasis, "
+    "and no low-cut neckline."
+)
+_CHINESE_TRADITIONAL_CHEST_EXPOSURE_FIXES = (
+    (r"\bsheer\b", "opaque"),
+    (r"\bdeep[- ]?cleavage\b", "covered upper torso"),
+    (r"\bcleavage\b", "covered upper torso"),
+    (r"\blow[- ]?cut neckline\b", "modest neckline"),
+    (r"\blow[- ]?cut\b", "modest neckline"),
+    (r"\bdeep[- ]?v\b", "modest neckline"),
+    (r"\bopen neckline\b", "modest neckline"),
+    (r"\blower neckline\b", "modest neckline"),
+    (r"\bdeep neckline\b", "modest neckline"),
+    (r"\bstrapless\b", "sleeved"),
+    (r"\bbackless\b", "modest, fully covered back"),
+    (r"\bbare shoulders?\b", "covered shoulders"),
+    (r"\bbare shoulder\b", "covered shoulders"),
+    (r"\bexposed shoulders?\b", "covered shoulders"),
+    (r"\bbare chest\b", "covered chest"),
+    (r"\brevealing chest\b", "covered chest"),
+    (r"\boff[- ]?shoulder\b", "sleeved"),
+    (r"\bbreast[\s-]?exposed\b", "covered chest"),
+    (r"\b乳沟\b", "covered chest"),
+    (r"\b露胸\b", "covered chest"),
+    (r"\b露乳\b", "covered chest"),
+    (r"\b裸露胸\b", "covered chest"),
+    (r"\b裸胸\b", "covered chest"),
+    (r"\b爆乳\b", "covered chest"),
+    (r"\b暴露胸\b", "covered chest"),
+    (r"\b露出[^,.;，。！？?!\n]*胸[^,.;，。！？?!\n]*", "covered chest"),
+)
+
+
+def _contains_chinese_traditional_garment(prompt: str) -> bool:
+    text = (prompt or "").lower()
+    for kw in _CHINESE_TRADITIONAL_GARMENT_KEYWORDS:
+        if kw in text:
+            return True
+    return False
+
+
+def _sanitize_prompt_for_chinese_garment_chest_rules(prompt: str) -> str:
+    if not (prompt or "").strip():
+        return ""
+    text = prompt.strip()
+    if not _contains_chinese_traditional_garment(text):
+        return text
+    for pattern, replacement in _CHINESE_TRADITIONAL_CHEST_EXPOSURE_FIXES:
+        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+    if _CHINESE_TRADITIONAL_IMAGE_COVER_CONSTRAINT.lower() not in text.lower():
+        text = f"{text} {_CHINESE_TRADITIONAL_IMAGE_COVER_CONSTRAINT}"
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 
 def _append_conversation_log(character_prompt: str, user_msg: str, assistant_reply: str) -> None:
@@ -820,6 +902,7 @@ def _call_xai_imagine(prompt: str, api_key: str, filename_suffix: str = "") -> s
     Returns local file path on success, None on failure.
     filename_suffix: optional suffix (e.g. "_1") to avoid overwriting when generating multiple images.
     """
+    prompt = _sanitize_prompt_for_chinese_garment_chest_rules(prompt or "")
     if not (prompt or prompt.strip()) or not (api_key or "").strip():
         return None
     key = api_key.strip()
