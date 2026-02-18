@@ -1699,13 +1699,7 @@ async def _run_company_research_and_send(
             done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"Company research: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
-
-    if report:
-        # Avoid flooding the chat; keep a sizable preview and rely on saved markdown for full text.
-        preview_limit = 12000
-        preview = report if len(report) <= preview_limit else (report[:preview_limit] + "\n\n[Truncated in chat. Full report is saved to file.]")
-        await send_text_chunked(bot, chat_id, preview)
-        _append_conversation_log(character_prompt or "", f"[Background company research] {company} ({depth})", preview[:3000])
+    _append_conversation_log(character_prompt or "", f"[Background company research] {company} ({depth})", done_msg)
 
 
 async def _run_public_financial_analysis_and_send(
@@ -1752,12 +1746,7 @@ async def _run_public_financial_analysis_and_send(
             done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"Public financial analysis: {company} ({depth})")
     await send_text_chunked(bot, chat_id, done_msg)
-
-    if report:
-        preview_limit = 12000
-        preview = report if len(report) <= preview_limit else (report[:preview_limit] + "\n\n[Truncated in chat. Full report is saved to file.]")
-        await send_text_chunked(bot, chat_id, preview)
-        _append_conversation_log(character_prompt or "", f"[Background public financial analysis] {company} ({depth})", preview[:3000])
+    _append_conversation_log(character_prompt or "", f"[Background public financial analysis] {company} ({depth})", done_msg)
 
 
 async def _run_news_summary_and_send(
@@ -1805,12 +1794,11 @@ async def _run_news_summary_and_send(
             done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"News summary: {date_token} ({timezone_label})")
     await send_text_chunked(bot, chat_id, done_msg)
-
-    if report:
-        preview_limit = 12000
-        preview = report if len(report) <= preview_limit else (report[:preview_limit] + "\n\n[Truncated in chat. Full report is saved to file.]")
-        await send_text_chunked(bot, chat_id, preview)
-        _append_conversation_log(character_prompt or "", f"[Background news summary] {date_token} ({timezone_label})", preview[:3000])
+    _append_conversation_log(
+        character_prompt or "",
+        f"[Background news summary] {date_token} ({timezone_label})",
+        done_msg,
+    )
 
 
 async def _run_web_search_and_send(
@@ -1851,12 +1839,7 @@ async def _run_web_search_and_send(
             done_msg += f"\nEmail sent to: {_email_targets()}"
     await send_report_file(bot, chat_id, path or "", f"Web search: {query}")
     await send_text_chunked(bot, chat_id, done_msg)
-
-    if report:
-        preview_limit = 12000
-        preview = report if len(report) <= preview_limit else (report[:preview_limit] + "\n\n[Truncated in chat. Full report is saved to file.]")
-        await send_text_chunked(bot, chat_id, preview)
-        _append_conversation_log(character_prompt or "", f"[Background web search] {query}", preview[:3000])
+    _append_conversation_log(character_prompt or "", f"[Background web search] {query}", done_msg)
 
 
 def _history_to_entries(history: list) -> list[dict]:
