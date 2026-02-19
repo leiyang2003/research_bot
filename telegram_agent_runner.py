@@ -723,7 +723,7 @@ def _build_config() -> dict:
         commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
         if _bot_id in {"bot_1", "bot_3"}:
             commands["/self"] = "Generate a stylized self-portrait image that matches the active persona."
-            commands["/now"] = "Generate 2 different images from last 2 rounds + persona (no outfit/color/location)."
+            commands["/now"] = "Generate 2 images from last 2 rounds + shared character style and clothing."
 
     return {
         "env": env,
@@ -2358,18 +2358,21 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
 def _now_portrait_prompt(
     character_prompt: str,
     last_2_rounds: list[tuple[str, str]],
+    shared_style: str = "",
     chat_backend: str = "grok",
     xai_key: str = "",
     selected_round: int = 0,
     variant_hint: str = "",
 ) -> tuple[str, str]:
-    """Generate image prompt from persona + selected conversation round. No outfit/color/location."""
+    """Generate image prompt from shared character style + selected conversation round."""
     if not (character_prompt or "").strip():
         return "", "No character prompt."
     if not last_2_rounds:
         return "", "No conversation yet. Chat at least 2 turns first."
     if len(last_2_rounds) < 2:
         return "", "No enough conversation context for now. Need at least 2 turns."
+    if not (shared_style or "").strip():
+        return "", "No shared character style."
     focus_round = max(0, min(int(selected_round), len(last_2_rounds) - 1))
     system = (
         "You are an image prompt writer for high-quality character scene generation.\n"
@@ -2399,6 +2402,8 @@ def _now_portrait_prompt(
     variant_part = f"{variant_hint}\n\n" if variant_hint else ""
     user = (
         f"{variant_part}"
+        "Use this shared style as hard constraints for both images:\n"
+        f"{shared_style.strip()}\n\n"
         f"Build one portrait prompt for this single image only.\n"
         f"Focus on Round {target_round_no} and make this image clearly different from Round {contrast_round_no}.\n"
         "Use the selected round's scene, character position, and action; do not mirror the same composition as the contrast round.\n\n"
@@ -2429,6 +2434,67 @@ def _now_portrait_prompt(
         return "", f"Prompt generation failed: {exc!s}"
 
 
+def _now_shared_style_prompt(
+    character_prompt: str,
+    chat_backend: str = "grok",
+    xai_key: str = "",
+) -> tuple[str, str]:
+    if not (character_prompt or "").strip():
+        return "", "No character prompt."
+
+    self_photo_section = _extract_self_photo_section(character_prompt)
+    outfit, color_scheme = _pick_random_outfit_and_color(_bot_id)
+    outfit_hint = ""
+    if outfit and color_scheme:
+        outfit_hint = (
+            f"This time's shared style must use outfit: {outfit}. "
+            f"Color scheme (must use): {color_scheme}."
+        )
+
+    system = (
+        "You are an image prompt writer for high-quality character appearance design.\n"
+        "Create one English prompt describing only the character's reusable visual style.\n"
+        "Requirements:\n"
+        "- One character only, consistent and detailed appearance.\n"
+        "- No scene composition or action details; strictly reusable character/style baseline.\n"
+        "- Include fabric/texture style, pose tendency, and overall visual tone.\n"
+        "- Keep this stable so it can be shared across two images.\n"
+        "Return one compact paragraph."
+        f"{_NSFW_MAX_SYSTEM_HINT}"
+    )
+
+    persona_part = character_prompt.strip()
+    if self_photo_section:
+        user = (
+            f"{outfit_hint}\n\n"
+            "Based on persona and persona's \"self拍照的特点\", build a shared character appearance block.\n\n"
+            "Persona:\n"
+            f"{persona_part}\n\n"
+            "Self-photo section (self拍照的特点) — prioritize these style/angle/atmosphere guidelines:\n"
+            f"{self_photo_section}\n\n"
+        )
+    else:
+        user = f"{outfit_hint}\n\nBased on persona, build a shared character appearance block.\n\nPersona:\n{persona_part}\n\n"
+
+    try:
+        prompt, err = _dp._chat_with_fallback(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            chat_backend,
+            xai_key,
+            max_tokens=220,
+            temperature=0.25,
+            timeout=60,
+        )
+        if err:
+            return "", f"Shared style generation failed: {err}"
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return "", "Shared style generation returned empty content."
+        return prompt, ""
+    except Exception as exc:
+        return "", f"Shared style generation failed: {exc!s}"
+
+
 def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, str]]) -> tuple[list[str], str]:
     """Generate 2 different images from persona + last 2 rounds. Returns (paths, err)."""
     if _bot_id not in {"bot_1", "bot_3"}:
@@ -2439,6 +2505,10 @@ def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, st
     xai_key = (os.environ.get("XAI_API_KEY") or "").strip()
     if not xai_key:
         return [], "Missing XAI_API_KEY."
+
+    shared_style, err = _now_shared_style_prompt(character_prompt, chat_backend, xai_key)
+    if err:
+        return [], err
 
     paths = []
     for i in range(2):
@@ -2455,6 +2525,7 @@ def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, st
         prompt, err = _now_portrait_prompt(
             character_prompt,
             last_2_rounds,
+            shared_style=shared_style,
             chat_backend,
             xai_key,
             selected_round=i,
