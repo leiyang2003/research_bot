@@ -2526,8 +2526,8 @@ def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, st
             character_prompt,
             last_2_rounds,
             shared_style=shared_style,
-            chat_backend,
-            xai_key,
+            chat_backend=chat_backend,
+            xai_key=xai_key,
             selected_round=i,
             variant_hint=variant_hint,
         )
