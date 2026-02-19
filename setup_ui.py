@@ -242,7 +242,11 @@ def _write_env_for_agent(agent_id: str) -> Path | None:
             env_lines.append(f"GROK_CHAT_MODEL={fallback_model}")
     bot3_progress_header = _as_bool(agent.get("bot3_progress_header", False))
     env_lines.append(f"BOT3_PROGRESS_HEADER={'1' if bot3_progress_header else '0'}")
-    persona_path = f"personas/{agent_id}/{agent.get('persona_filename', 'persona.txt')}"
+    # Keep bot_1 bound to its canonical persona file for consistency with runner fallback.
+    if agent_id == "bot_1":
+        persona_path = "personas/bot_1/persona.txt"
+    else:
+        persona_path = f"personas/{agent_id}/{agent.get('persona_filename', 'persona.txt')}"
     env_lines.append(f"TELEGRAM_PERSONA_FILE={persona_path}")
     env_file = _SCRIPT_DIR / f".env.{agent_id}"
     env_file.write_text("\n".join(env_lines), encoding="utf-8")

@@ -29,19 +29,30 @@ import email.utils
 from dotenv import load_dotenv
 load_dotenv(_script_dir / ".env")
 
-# Load character persona from TELEGRAM_PERSONA_FILE (path relative to script dir)
+# Determine bot id first, then load persona.
+_workspace_env = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
+if _workspace_env:
+    _bot_id = Path(_workspace_env).name
+else:
+    _bot_id = None
+
+# Load character persona from TELEGRAM_PERSONA_FILE (path relative to script dir),
+# with hard preference for bot_1 persona file on disk regardless of environment file name.
 _persona_filename = os.environ.get("TELEGRAM_PERSONA_FILE", "").strip()
 _persona_path = None
-if _persona_filename:
+if _bot_id == "bot_1":
+    forced_persona = (_script_dir / "personas" / "bot_1" / "persona.txt").resolve()
+    if forced_persona.exists():
+        _persona_path = forced_persona
+
+if _persona_path is None and _persona_filename:
     _persona_path = (_script_dir / _persona_filename).resolve()
     if not _persona_path.exists():
         _persona_path = (_script_dir / "personas" / _persona_filename).resolve()
-    if _persona_path.exists():
-        try:
-            DEFAULT_PERSONA = _persona_path.read_text(encoding="utf-8").strip()
-        except Exception:
-            DEFAULT_PERSONA = "You are a helpful assistant."
-    else:
+if _persona_path and _persona_path.exists():
+    try:
+        DEFAULT_PERSONA = _persona_path.read_text(encoding="utf-8").strip()
+    except Exception:
         DEFAULT_PERSONA = "You are a helpful assistant."
 else:
     DEFAULT_PERSONA = "You are a helpful assistant."
@@ -78,7 +89,6 @@ def _configure_bot_scoped_dynamic_prompt_dirs(bot_id: str | None) -> None:
 
 
 # Per-bot state file so each bot has its own chat state (fixes shared Ani persona when switching bots)
-_workspace_env = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
 if _workspace_env:
     _bot_id = Path(_workspace_env).name
 else:
@@ -472,21 +482,29 @@ BOT3_MOVE_KEYWORDS = BOT1_MOVE_KEYWORDS if _bot_id == "bot_1" else BOT3_MOVE_KEY
 
 
 def _default_story_state() -> dict:
+    default_scene = "main_hall" if _bot_id == "bot_1" else "street"
     return {
-        "current_scene": "street",
+        "current_scene": default_scene,
         "plot_stage": 0,
         "turn_count": 0,
         "recent_events": [],
     }
 
 
+def _get_default_story_scene() -> str:
+    return "main_hall" if _bot_id == "bot_1" else "street"
+
+
+def _normalize_story_scene(scene_id: object) -> str:
+    scene = (scene_id or "").strip() if isinstance(scene_id, str) else _get_default_story_scene()
+    return scene if scene in BOT3_SCENES else _get_default_story_scene()
+
+
 def _sanitize_story_state(raw: object) -> dict:
     if not isinstance(raw, dict):
         return _default_story_state()
     state = _default_story_state()
-    current_scene = raw.get("current_scene")
-    if isinstance(current_scene, str) and current_scene in BOT3_SCENES:
-        state["current_scene"] = current_scene
+    state["current_scene"] = _normalize_story_scene(raw.get("current_scene"))
     plot_stage = raw.get("plot_stage")
     if isinstance(plot_stage, int) and plot_stage >= 0:
         state["plot_stage"] = plot_stage
@@ -506,7 +524,7 @@ def _bot3_execute_actions(story_state: dict, actions: list[dict]) -> list[str]:
         action_type = action.get("type")
         if action_type == "MOVE_SCENE":
             target = action.get("target_scene")
-            current = story_state.get("current_scene", "street")
+            current = _normalize_story_scene(story_state.get("current_scene"))
             if target not in BOT3_SCENES:
                 continue
             if target != current and target not in BOT3_SCENES[current]["exits"]:
@@ -521,8 +539,8 @@ def _bot3_execute_actions(story_state: dict, actions: list[dict]) -> list[str]:
             continue
 
         if action_type == "ADVANCE_PLOT":
-            scene_id = story_state.get("current_scene", "street")
-            hooks = BOT3_SCENES.get(scene_id, BOT3_SCENES["street"]).get("hooks") or []
+            scene_id = _normalize_story_scene(story_state.get("current_scene"))
+            hooks = BOT3_SCENES[scene_id].get("hooks") or []
             hook = action.get("hook")
             if not hook:
                 stage = int(story_state.get("plot_stage", 0))
@@ -535,8 +553,8 @@ def _bot3_execute_actions(story_state: dict, actions: list[dict]) -> list[str]:
 
 
 def _bot3_runtime_prompt(story_state: dict) -> str:
-    scene_id = story_state.get("current_scene", "street")
-    scene = BOT3_SCENES.get(scene_id, BOT3_SCENES["street"])
+    scene_id = _normalize_story_scene(story_state.get("current_scene"))
+    scene = BOT3_SCENES[scene_id]
     recent = story_state.get("recent_events", [])[-5:]
     recent_text = "\n".join(f"- {x}" for x in recent) if recent else "- 暂无"
     exits = ", ".join(scene.get("exits", []))
@@ -581,8 +599,8 @@ def _bot3_progress_header(actions: list[dict], state_before: dict, state_after: 
         return "【剧情推进】未触发可读动作，保持当前剧情。"
 
     # Add a concrete result hint when possible.
-    before_scene = BOT3_SCENES.get(state_before.get("current_scene", "street"), {}).get("title", "street")
-    after_scene = BOT3_SCENES.get(state_after.get("current_scene", "street"), {}).get("title", "street")
+    before_scene = BOT3_SCENES.get(_normalize_story_scene(state_before.get("current_scene")), {}).get("title", "street")
+    after_scene = BOT3_SCENES.get(_normalize_story_scene(state_after.get("current_scene")), {}).get("title", "street")
     if before_scene != after_scene:
         details.append(f"场景结果：{before_scene} -> {after_scene}")
 
