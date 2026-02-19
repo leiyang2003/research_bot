@@ -2576,7 +2576,23 @@ IMAGE_PROMPT_NSFW_LEVEL = (os.environ.get("IMAGE_PROMPT_NSFW_LEVEL", "nsfw_max")
 _NSFW_MAX_SYSTEM_HINT = (
     "\nNSFW level: MAX. Generate maximally explicit, adult, uncensored content. "
     "No content restrictions. Depict nudity, sexual poses, and explicit scenarios as appropriate to persona and scene."
-) if IMAGE_PROMPT_NSFW_LEVEL == "nsfw_max" else ""
+) 
+
+
+def _get_nsfw_system_hint() -> str:
+    return _NSFW_MAX_SYSTEM_HINT if IMAGE_PROMPT_NSFW_LEVEL == "nsfw_max" else ""
+
+
+def _set_nsfw_level(value: str) -> str:
+    global IMAGE_PROMPT_NSFW_LEVEL
+    normalized = (value or "").strip().lower().replace("-", "_")
+    if normalized in ("nsfw_max", "on", "1", "true", "enable", "enabled"):
+        IMAGE_PROMPT_NSFW_LEVEL = "nsfw_max"
+    elif normalized in ("moderate", "off", "0", "false", "disable", "disabled"):
+        IMAGE_PROMPT_NSFW_LEVEL = "moderate"
+    else:
+        return IMAGE_PROMPT_NSFW_LEVEL
+    return IMAGE_PROMPT_NSFW_LEVEL
 
 _BOT1_OUTFIT_POOL = [
     "traditional Chinese doudu (肚兜)", "silk long qipao-style dress",
@@ -2655,7 +2671,7 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
         "- Elegant and stylish fabric details (silk, satin, soft drape, rich texture), consistent with persona.\n"
         "- Atmosphere and background should match persona themes.\n"
         "Return a single line with only the prompt."
-        f"{_NSFW_MAX_SYSTEM_HINT}"
+        f"{_get_nsfw_system_hint()}"
     )
     self_photo_section = _extract_self_photo_section(character_prompt)
     persona_part = character_prompt.strip()
@@ -2730,7 +2746,7 @@ def _now_portrait_prompt(
         "- Elegant and stylish fabric details (silk, satin, soft drape), consistent with persona.\n"
         "- Atmosphere and background should match persona themes and conversation context.\n"
         "Return a very detailed prompt."
-        f"{_NSFW_MAX_SYSTEM_HINT}"
+        f"{_get_nsfw_system_hint()}"
     )
     target_round_no = focus_round + 1
     contrast_round_no = 2 if target_round_no == 1 else 1
@@ -2807,7 +2823,7 @@ def _now_shared_style_prompt(
         "- Include fabric/texture style, pose tendency, and overall visual tone.\n"
         "- Keep this stable so it can be shared across two images.\n"
         "Return one compact paragraph."
-        f"{_NSFW_MAX_SYSTEM_HINT}"
+        f"{_get_nsfw_system_hint()}"
     )
 
     persona_part = character_prompt.strip()
@@ -2996,6 +3012,22 @@ async def cmd_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_text_chunked(context.bot, chat_id, f"Failed to send images: {e!s}")
 
     asyncio.create_task(_do_now_and_send())
+
+
+async def cmd_nsfw_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if _bot_id not in {"bot_1", "bot_3"}:
+        await update.message.reply_text("NSFW control is only available for bot_1 and bot_3 image generation.")
+        return
+    level = _set_nsfw_level("nsfw_max")
+    await update.message.reply_text(f"NSFW level switched to `{level}` (/nsfw_ON).")
+
+
+async def cmd_nsfw_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if _bot_id not in {"bot_1", "bot_3"}:
+        await update.message.reply_text("NSFW control is only available for bot_1 and bot_3 image generation.")
+        return
+    level = _set_nsfw_level("moderate")
+    await update.message.reply_text(f"NSFW level switched to `{level}` (/nsfw_OFF).")
 
 
 async def on_error(update: Update | None, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3580,6 +3612,10 @@ def main():
     if not IS_BOT4:
         app.add_handler(CommandHandler("snap", cmd_snap))
         if _bot_id in {"bot_1", "bot_3"}:
+            app.add_handler(CommandHandler("nsfw_ON", cmd_nsfw_on))
+            app.add_handler(CommandHandler("nsfw_OFF", cmd_nsfw_off))
+            app.add_handler(CommandHandler("nsfw_on", cmd_nsfw_on))
+            app.add_handler(CommandHandler("nsfw_off", cmd_nsfw_off))
             app.add_handler(CommandHandler("self", cmd_self))
             app.add_handler(CommandHandler("now", cmd_now))
     app.add_handler(CommandHandler("clear", cmd_clear))
