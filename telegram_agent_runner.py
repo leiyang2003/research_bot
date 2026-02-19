@@ -1112,6 +1112,8 @@ def _is_news_summary_intent(text: str) -> bool:
     lower = (text or "").lower()
     if not lower:
         return False
+    if "podcast" in lower or "podcast format" in lower:
+        return False
 
     # Keep knowledge style questions in normal chat.
     knowledge_prompts = (
@@ -1382,6 +1384,39 @@ async def _handle_skill_invocation_message(
         )
         return True
 
+    if normalized_skill in {"report review", "report recall", "reports review", "reports lookup", "report lookup"}:
+        query = _extract_report_query_args(request, args)
+        if not query:
+            await send_text_chunked(
+                bot,
+                chat_id,
+                (
+                    "I can review reports for you. Provide the topic in the skill body, for example:\n"
+                    "[[SKILL:Report Review]]question=Compare A vs B company research in last 2 days[[/SKILL]]"
+                ),
+            )
+            return True
+        reply, err = await asyncio.to_thread(_answer_from_reports_only, query)
+        if err:
+            await send_text_chunked(
+                bot,
+                chat_id,
+                f"Failed to read reports: {err}",
+            )
+            return True
+        if not reply:
+            await send_text_chunked(
+                bot,
+                chat_id,
+                "No matching report content was found for that request.",
+            )
+            return True
+        state["history"] = list(state["history"]) + [(request, reply)]
+        _append_conversation_log(state["character_prompt"], request, reply)
+        _save_states()
+        await send_text_chunked(bot, chat_id, reply)
+        return True
+
     return False
 
 
@@ -1464,6 +1499,318 @@ def _infer_research_depth(text: str) -> str:
     if any(k in lower for k in ("brief", "short", "简要", "简单")):
         return "brief"
     return "standard"
+
+
+def _is_reports_folder_query(text: str) -> bool:
+    if _bot_id != "bot_2":
+        return False
+    lower = (text or "").lower()
+    if not lower:
+        return False
+    trigger_keywords = (
+        "news summary",
+        "news digest",
+        "news roundup",
+        "company research",
+        "research report",
+        "due diligence",
+        "dd report",
+        "investment memo",
+        "public analysis",
+        "company comparison",
+        "compare",
+        "comparison",
+        "similarity",
+        "vs",
+        "podcast",
+        "summarize",
+        "summary",
+        "总结",
+        "汇总",
+        "新闻",
+        "新闻汇总",
+        "新闻摘要",
+        "报告",
+        "对比",
+        "研究",
+    )
+    return any(k in lower for k in trigger_keywords)
+
+
+def _is_podcast_request(text: str) -> bool:
+    lower = (text or "").lower()
+    if not lower:
+        return False
+    return any(k in lower for k in ("podcast", "播客", "音频", "口播", "播报"))
+
+
+def _extract_report_review_query(text: str) -> str:
+    if not text:
+        return ""
+    raw = (text or "").strip()
+    m = re.search(r"\[\[skill:\s*report review\s*\]\](.*?)\[\[/skill\]\]", raw, flags=re.I | re.S)
+    if m:
+        body = m.group(1).strip()
+        if body:
+            return body
+    return raw
+
+
+def _extract_report_query_args(text: str, args: dict[str, str] | None) -> str:
+    if not isinstance(args, dict):
+        return _extract_report_review_query(text)
+    query = (args.get("query") or args.get("q") or args.get("question") or args.get("topic") or "").strip()
+    if query:
+        return query
+    return _extract_report_review_query(text)
+
+
+def _report_feature_from_query(text: str) -> str:
+    lower = (text or "").lower()
+    if any(k in lower for k in ("news summary", "news roundup", "新闻", "新闻汇总", "新闻摘要", "新闻周报", "今日新闻", "今天", "yesterday", "today")):
+        return "news_summary"
+    if any(k in lower for k in ("company research", "research report", "due diligence", "dd report", "投资", "尽调", "研究报告", "投研", "研究")):
+        return "company_research"
+    if any(k in lower for k in ("public analysis", "public financial", "public financial analysis", "财务", "财务分析", "财报")):
+        return "public_financial_analysis"
+    if any(k in lower for k in ("web search", "search", "web", "搜索", "调研", "from web", "web search")):
+        return "web_search"
+    return ""
+
+
+def _extract_report_date_tokens(text: str) -> list[str]:
+    if not text:
+        return []
+    lower = (text or "").lower()
+    tokens: list[str] = []
+    if re.search(r"\b(today|today's|今日|今天)\b", lower):
+        tokens.append(datetime.now().strftime("%Y-%m-%d"))
+    if re.search(r"\b(yesterday|昨日|昨天|昨日新闻)\b", lower):
+        tokens.append((datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d"))
+
+    explicit = re.search(r"\b(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})\b", text)
+    if explicit:
+        tokens.append(f"{int(explicit.group(1)):04d}-{int(explicit.group(2)):02d}-{int(explicit.group(3)):02d}")
+    return sorted(set(tokens), reverse=True)
+
+
+def _extract_report_entities(text: str) -> list[str]:
+    if not text:
+        return []
+    raw = re.sub(r"[\n\r]+", " ", text)
+    entities: list[str] = []
+    candidates = re.findall(
+        r"([A-Za-z0-9\u4e00-\u9fff][^,;\u3002\u002e!?]{0,80}?)\s*(?:vs|v\.?s\.?|versus|对比|比较|和|与)\s*([A-Za-z0-9\u4e00-\u9fff][^,;\u3002\u002e!?]{0,80}?)",
+        raw,
+        flags=re.I,
+    )
+    stop = ("and", "or", "the", "a", "an", "on", "of", "for", "news", "summary", "report", "company", "research", "public", "financial", "analysis", "vs", "versus", "with", "and")
+    for a, b in candidates:
+        for item in (a, b):
+            cleaned = re.sub(r"\s+", " ", item).strip().strip(" ,;:。,.!?\u3002\u3001")
+            cleaned = re.sub(r"\b(?:from|of|on|for|and|or|with|and|the|a|an)\b", "", cleaned, flags=re.I).strip()
+            if cleaned and len(cleaned) >= 2 and cleaned not in stop:
+                entities.append(cleaned)
+    if not entities:
+        return []
+    # 去重且保留顺序
+    dedup: list[str] = []
+    for e in entities:
+        if e not in dedup:
+            dedup.append(e)
+    return dedup[:4]
+
+
+def _report_search_roots() -> list[str]:
+    if _bot_id != "bot_2":
+        return []
+    roots: list[str] = []
+    seen: set[str] = set()
+    candidates: list[Path] = []
+
+    explicit_root = (os.environ.get("REPORTS_ROOT") or "").strip()
+    if explicit_root:
+        candidates.append(Path(explicit_root).expanduser())
+    workspace = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
+    if workspace:
+        candidates.append(Path(workspace).expanduser())
+    else:
+        workspace_dir = getattr(_cb, "WORKSPACE_DIR", None)
+        if workspace_dir:
+            candidates.append(Path(workspace_dir))
+
+    if not candidates:
+        candidates.append(Path(".").resolve())
+
+    for base in candidates:
+        reports_dir = (base / "reports").resolve()
+        if reports_dir.exists():
+            resolved = str(reports_dir)
+            if resolved not in seen:
+                roots.append(resolved)
+                seen.add(resolved)
+    if not roots and workspace:
+        candidates_dir = Path(workspace).expanduser()
+        if (candidates_dir / "runtime_reports").exists():
+            resolved = str((candidates_dir / "runtime_reports").resolve())
+            if resolved not in seen:
+                roots.append(resolved)
+                seen.add(resolved)
+    return roots
+
+
+def _read_report_snippet(report_path: Path, max_chars: int = 3800) -> str:
+    try:
+        text = report_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text.strip()
+    return text[:max_chars].rstrip() + "\n\n[truncated]"
+
+
+def _find_relevant_report_paths(
+    query: str,
+    *,
+    top_k: int = 3,
+    max_scan_paths: int = 300,
+) -> list[str]:
+    if _bot_id != "bot_2":
+        return []
+    feature = _report_feature_from_query(query)
+    date_tokens = set(_extract_report_date_tokens(query))
+    entities = [e.lower() for e in _extract_report_entities(query)]
+    ql = (query or "").lower()
+    token_set = set(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{2,20}", ql))
+    candidates: list[tuple[int, float, Path]] = []
+    scanned = 0
+
+    for root in _report_search_roots():
+        root_path = Path(root)
+        if not root_path.exists():
+            continue
+        for p in root_path.rglob("*.md"):
+            if scanned >= max_scan_paths:
+                break
+            scanned += 1
+            pname = p.name.lower()
+            pstr = str(p).lower()
+            score = 0
+            if feature and feature in pstr:
+                score += 6
+            if not feature:
+                score += 2
+            for tok in token_set:
+                if tok in pstr:
+                    score += 2
+            for ent in entities:
+                if ent and ent in pstr:
+                    score += 4
+            for dt in date_tokens:
+                if dt and dt in pstr:
+                    score += 5
+            if "news_summary" in feature or "public financial" in feature:
+                # slight preference for matching requested feature and modern filenames
+                if feature and feature in pstr:
+                    score += 1
+            if score > 0:
+                try:
+                    mtime = p.stat().st_mtime
+                except Exception:
+                    mtime = 0
+                candidates.append((score, mtime, p))
+
+        if scanned >= max_scan_paths:
+            break
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    uniq: list[str] = []
+    for score, _, p in candidates:
+        try:
+            pstr = str(p.resolve())
+        except Exception:
+            pstr = str(p)
+        if pstr not in uniq:
+            uniq.append(pstr)
+        if len(uniq) >= top_k:
+            break
+    return uniq
+
+
+def _answer_from_reports_only(user_msg: str) -> tuple[str, str]:
+    if _bot_id != "bot_2":
+        return "", "Report lookup is only enabled for bot_2."
+    if not _is_reports_folder_query(user_msg):
+        return "", "Please ask report-related questions such as summary, comparison, or similarity first."
+
+    report_paths = _find_relevant_report_paths(user_msg)
+    if not report_paths:
+        feature = _report_feature_from_query(user_msg)
+        hint = ""
+        if feature == "news_summary":
+            hint = " (try asking me to run: news summary first)"
+        elif feature == "company_research":
+            hint = " (try asking me to run: company research Company Name first)"
+        return "", f"没有在 reports 文件夹里找到合适的报告，无法直接回答这个问题{hint}。"
+
+    chunks: list[str] = []
+    for p in report_paths:
+        text = _read_report_snippet(Path(p), max_chars=4200)
+        if text:
+            chunks.append(f"Source: {p}\n{text}")
+    if not chunks:
+        return "", "报告文件无法读取。"
+
+    report_bundle = "\n\n".join(chunks)
+    language = _detect_query_language(user_msg)
+    if language == "中文":
+        lang_instruction = "请仅使用下列报告内容作答，不要凭空推断。"
+    elif language == "English":
+        lang_instruction = "Answer strictly from the report content below; do not invent facts."
+    elif language == "日语":
+        lang_instruction = "以下のレポート本文のみを根拠として、推測はしないで答えてください。"
+    else:
+        lang_instruction = "Answer in the user's language using only the report content below."
+    if _is_podcast_request(user_msg):
+        output_instruction = (
+            "Format as podcast narration: opener, 3-5 concise segments with transitions, and a short outro with takeaways."
+        )
+    else:
+        output_instruction = "Use clear sections and include a practical next-step checklist."
+
+    system = (
+        "你是投研信息助理。任务：基于给定报告内容回答问题，并且清晰、可执行。"
+        "若资料不完整或缺失，请直接指出\"材料不足\"，并给出可继续补充的建议。"
+        f"{lang_instruction}"
+        f"{output_instruction}"
+    )
+    user_prompt = (
+        "问题：\n"
+        f"{user_msg}\n\n"
+        "可用报告（优先使用最相关内容）：\n\n"
+        f"{report_bundle}\n\n"
+        "请只使用上述内容，不要添加未给出事实。可输出结构化建议、对比结论与下一步建议。"
+    )
+
+    reply, err = _build_single_turn_chat(
+        system,
+        user_prompt,
+        chat_backend="grok",
+        xai_key=(os.environ.get("XAI_API_KEY") or "").strip(),
+        temperature=0.25,
+        max_tokens=1600,
+    )
+    if err:
+        return "", err
+    reply = (reply or "").strip()
+    if not reply:
+        return "", "材料不足，暂时无法回答。"
+    return reply, ""
 
 
 def _clean_company_candidate(candidate: str) -> str:
@@ -3141,6 +3488,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             )
             return
+
+    if _bot_id == "bot_2" and enable_skill_exec and _is_reports_folder_query(user_msg):
+        reply, err = await asyncio.to_thread(_answer_from_reports_only, user_msg)
+        if err:
+            await send_text_chunked(context.bot, chat_id, f"我暂时没法直接读取报告：{err}。")
+            return
+        if not reply:
+            await send_text_chunked(context.bot, chat_id, "当前检索到的报告不足以回答该问题，建议先补跑相关报告。")
+            return
+        state["history"] = list(state["history"]) + [(user_msg, reply)]
+        _append_conversation_log(state["character_prompt"], user_msg, reply)
+        _save_states()
+        await send_text_chunked(context.bot, chat_id, reply)
+        return
 
     full_reply = ""
     history_for_state = list(state["history"])
