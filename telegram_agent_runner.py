@@ -723,7 +723,7 @@ def _build_config() -> dict:
         commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
         if _bot_id in {"bot_1", "bot_3"}:
             commands["/self"] = "Generate a stylized self-portrait image that matches the active persona."
-            commands["/now"] = "Generate 2 images from last 2 rounds + shared character style and clothing."
+            commands["/now"] = "Generate 2 now images from last 2 rounds: Spice and Regular."
 
     return {
         "env": env,
@@ -2660,6 +2660,130 @@ def _extract_self_photo_section(text: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _extract_identity_background(text: str) -> str:
+    """Extract the '基本身份背景' section from persona text."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    m = re.search(
+        r"(?:【)?基本身份背景(?:】)?[\s:：]*\s*\n(.*?)(?=\n\s*【|\n\s*外貌|\n\s*self拍照|\n\s*母狗|\n\s*性格|\n\s*行为|\n\s*语言|\n\s*可复用|\n\s*情绪|\n\s*做爱|\Z)",
+        text,
+        re.DOTALL,
+    )
+    return m.group(1).strip() if m else ""
+
+
+def _extract_now_visual_notes(
+    last_2_rounds: list[tuple[str, str]],
+    identity_background: str,
+    chat_backend: str = "grok",
+    xai_key: str = "",
+) -> tuple[str, str]:
+    """Extract detailed visual notes from recent conversation for image prompts."""
+    if not last_2_rounds:
+        return "", "No conversation yet. Chat at least 2 turns first."
+    if len(last_2_rounds) < 2:
+        return "", "No enough conversation context for now."
+
+    turns = []
+    for idx, (u, a) in enumerate(last_2_rounds, 1):
+        turns.append(f"Round {idx}:")
+        turns.append(f"User: {u or ''}")
+        turns.append(f"Assistant: {a or ''}")
+        turns.append("")
+    dialogue = "\n".join(turns).strip()
+
+    system = (
+        "You are a visual scene extractor for image generation.\n"
+        "From two-turn dialogue, extract concrete and detailed visual cues.\n"
+        "Prioritize the following: character appearance, clothing, expression, movement/pose, and scene details."
+    )
+    user = (
+        f"Persona identity background:\n{identity_background or 'No explicit background section found.'}\n\n"
+        f"Conversation:\n{dialogue}\n\n"
+        "Output 5 labeled sections only (each in one paragraph):\n"
+        "人物描述:\n服饰:\n表情:\n动作与姿势:\n场景:"
+    )
+
+    prompt, err = _dp._chat_with_fallback(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        chat_backend,
+        xai_key,
+        max_tokens=300,
+        temperature=0.2,
+        timeout=60,
+    )
+    if err:
+        return "", f"Failed to extract /now scene notes: {err}"
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return "", "Failed to extract visual notes from conversation."
+    return prompt, ""
+
+
+def _build_now_prompt(
+    character_prompt: str,
+    identity_background: str,
+    visual_notes: str,
+    mode: str,
+    chat_backend: str = "grok",
+    xai_key: str = "",
+) -> tuple[str, str]:
+    """Generate one prompt in Spice or Regular mode for now command."""
+    if not (character_prompt or "").strip():
+        return "", "No character prompt."
+    if not (visual_notes or "").strip():
+        return "", "No visual notes."
+
+    mode_norm = (mode or "").strip().lower()
+    if mode_norm == "spice":
+        mode_desc = (
+            "Spice mode: explicit, sensual, erotic, and emotionally charged; "
+            "stronger body language and tactile details."
+        )
+    else:
+        mode_desc = (
+            "Regular mode: artistic but restrained, elegant, and cinematic."
+        )
+
+    system = (
+        "You are an image prompt writer for high-quality character scene generation.\n"
+        "Create one English prompt for xAI Imagine.\n"
+        "Requirements:\n"
+        "- One character only, close portrait style.\n"
+        "- Include appearance, posture, expression, scene, lighting, and composition.\n"
+        "- Do not add extra explanation. Return only one line prompt.\n"
+        f"{_get_nsfw_system_hint()}"
+    )
+    user = (
+        f"Mode: {mode}.\n"
+        f"{mode_desc}\n\n"
+        "Persona full:\n"
+        f"{character_prompt.strip()}\n\n"
+        "Persona identity background:\n"
+        f"{identity_background or 'not provided'}\n\n"
+        "Extracted visual notes:\n"
+        f"{visual_notes}\n\n"
+        "Build one high-quality English image prompt. Spice and Regular must differ in framing, "
+        "distance, or action."
+    )
+
+    prompt, err = _dp._chat_with_fallback(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        chat_backend,
+        xai_key,
+        max_tokens=360,
+        temperature=0.3,
+        timeout=60,
+    )
+    if err:
+        return "", f"Prompt generation failed: {err}"
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return "", "Prompt generation returned empty content."
+    return prompt, ""
+
+
 def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai_key: str = "") -> tuple[str, str]:
     if not (character_prompt or "").strip():
         return "", "No character prompt."
@@ -2862,46 +2986,39 @@ def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, st
     """Generate 2 different images from persona + last 2 rounds. Returns (paths, err)."""
     if _bot_id not in {"bot_1", "bot_3"}:
         return [], "This bot does not support /now."
-    chat_backend = (os.environ.get("SNAP_CHAT_BACKEND", "grok") or "grok").strip().lower()
-    if chat_backend not in {"grok", "lan"}:
-        chat_backend = "grok"
+    chat_backend = "grok"
     xai_key = (os.environ.get("XAI_API_KEY") or "").strip()
     if not xai_key:
         return [], "Missing XAI_API_KEY."
 
-    shared_style, err = _now_shared_style_prompt(character_prompt, chat_backend, xai_key)
+    identity_background = _extract_identity_background(character_prompt)
+    visual_notes, err = _extract_now_visual_notes(
+        last_2_rounds,
+        identity_background,
+        chat_backend,
+        xai_key,
+    )
     if err:
         return [], err
 
     paths = []
-    for i in range(2):
-        if i == 0:
-            variant_hint = (
-                "Use Round 1 as a wide establishing shot with a distinct pose and expression. "
-                "Show different camera framing and body action than image 2."
-            )
-        else:
-            variant_hint = (
-                "Use Round 2 as a close, emotionally different shot with a distinct pose and action. "
-                "Framing and action must clearly differ from image 1."
-            )
-        prompt, err = _now_portrait_prompt(
-            character_prompt,
-            last_2_rounds,
-            shared_style=shared_style,
+    for i, mode in enumerate(("Spice", "Regular"), 1):
+        prompt, err = _build_now_prompt(
             chat_backend=chat_backend,
             xai_key=xai_key,
-            selected_round=i,
-            variant_hint=variant_hint,
+            mode=mode,
+            character_prompt=character_prompt,
+            identity_background=identity_background,
+            visual_notes=visual_notes,
         )
         if err:
-            return [], err
+            return [], f"{mode} prompt failed: {err}"
         try:
-            path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_now_{i + 1}")
+            path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_now_{i}")
             if path:
                 paths.append(path)
             else:
-                return [], "xAI image generation failed."
+                return [], f"xAI image generation failed for {mode}."
         except Exception as exc:
             return [], f"xAI image generation failed: {exc}"
     return paths, ""
