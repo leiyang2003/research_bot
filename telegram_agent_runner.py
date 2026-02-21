@@ -3480,7 +3480,7 @@ def _build_now_prompt(
     character_prompt: str,
     identity_background: str,
     visual_notes: str,
-    mode: str,
+    mode: str = "Regular",
     character_desc_and_attire: str = "",
     expression_pose: str = "",
     chat_backend: str = "grok",
