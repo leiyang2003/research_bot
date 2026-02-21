@@ -654,7 +654,7 @@ def _normalize_scene_text_to_id(text: str) -> str:
             return sid
 
     # Remove explicit prefixes that may appear from parser.
-            cleaned = re.sub(r"^\s*[【\[]?(?:目前场景|当前场景)(?:：|:)?\s*", "", raw)
+    cleaned = re.sub(r"^\s*[【\[]?(?:目前场景|当前场景)(?:：|:)?\s*", "", raw)
     cleaned = re.sub(r"^\s*新场景(?:：|:)?\s*", "", cleaned)
     cleaned = cleaned.replace("】", "").replace("】", "").strip("。；;:： ")
 
