@@ -3480,9 +3480,9 @@ def _build_now_prompt(
     character_prompt: str,
     identity_background: str,
     visual_notes: str,
+    mode: str,
     character_desc_and_attire: str = "",
     expression_pose: str = "",
-    mode: str,
     chat_backend: str = "grok",
     xai_key: str = "",
 ) -> tuple[str, str, dict[str, str]]:
