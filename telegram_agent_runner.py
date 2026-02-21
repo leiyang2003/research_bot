@@ -26,7 +26,17 @@ sys.path.insert(0, str(_script_dir))
 
 import requests
 import email.utils
-from dotenv import load_dotenv
+from telegram import InputMediaPhoto, Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.error import NetworkError
+
+try:
+    from dotenv import load_dotenv
+except Exception:
+    raise SystemExit(
+        "Missing dependency: python-dotenv. Install requirements first: pip install -r requirements.txt"
+    )
+
 load_dotenv(_script_dir / ".env")
 
 # Determine bot id first, then load persona.
@@ -480,9 +490,248 @@ BOT3_MOVE_KEYWORDS_FALLBACK = {
 BOT3_SCENES = BOT1_SCENES if _bot_id == "bot_1" else BOT3_SCENES_FALLBACK
 BOT3_MOVE_KEYWORDS = BOT1_MOVE_KEYWORDS if _bot_id == "bot_1" else BOT3_MOVE_KEYWORDS_FALLBACK
 
+_SCENE_KEYWORDS: dict[str, list[str]] = {
+    "main_hall": [
+        "正厅",
+        "主厅",
+        "正院大厅",
+        "正院大堂",
+        "正院",
+        "乔府",
+        "大院",
+        "前厅",
+        "偏厅",
+        "会客厅",
+        "客厅",
+        "偏殿",
+        "偏堂",
+        "主府",
+    ],
+    "study": [
+        "书房",
+        "静书阁",
+        "静书楼",
+        "内书房",
+        "书楼",
+        "书室",
+    ],
+    "courtyard": [
+        "后院",
+        "庭院",
+        "院子",
+        "后花园",
+        "中庭",
+        "花园",
+    ],
+    "guest_room": [
+        "秋夜院卧室",
+        "秋夜院/卧室",
+        "卧室",
+        "寝室",
+        "闺阁",
+        "客房",
+        "房间",
+        "卧房",
+    ],
+    "garden_pavilion": [
+        "凉亭",
+        "月廊",
+        "廊子",
+        "廊院",
+        "花廊",
+    ],
+    "opera_room": [
+        "小戏台",
+        "戏台",
+        "舞台",
+    ],
+    "tea_house": [
+        "茶室",
+        "茶会",
+        "茶馆",
+        "内府",
+    ],
+    "back_hall": [
+        "走廊",
+        "回廊",
+        "偏殿",
+        "偏楼",
+        "廊道",
+    ],
+    "home": [
+        "家里",
+        "家中",
+        "住所",
+    ],
+    "cafe": [
+        "咖啡馆",
+        "咖啡厅",
+        "咖啡店",
+        "店里",
+    ],
+    "park": [
+        "公园",
+        "公园里",
+    ],
+    "street": [
+        "街道",
+        "街上",
+        "路上",
+    ],
+}
+
+
+def _extract_section_block(text: str, section_title: str) -> str:
+    """Extract the block under a fullwidth-header section marker."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    pattern = rf"(?:【)?{re.escape(section_title)}(?:】)?[\s:：]*\n(.*?)(?=\n\s*【|\Z)"
+    m = re.search(pattern, text, re.DOTALL)
+    return m.group(1).strip() if m else ""
+
+
+def _extract_scene_id_from_text(text: str) -> str:
+    """Infer a scene id from the most specific location mention in text."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+
+    for scene_id, aliases in _SCENE_KEYWORDS.items():
+        for alias in aliases:
+            if not alias:
+                continue
+            context_patterns = [
+                rf"(?:去|到|回到|回去|回|前往|来到|来|进|到达|抵达|在)\s*{re.escape(alias)}",
+                rf"{re.escape(alias)}[里中前后]?(?:见到|见|看到|里|边|中|前|后)",
+                rf"^{re.escape(alias)}$",
+                rf"{re.escape(alias)}(?:里|中|前|后)?(?=$|[，。;；:：、,\n\t\r ])",
+                rf"{re.escape(alias)}(?:的|里|中|前|后|边|旁|旁边|内部)?(?=$|[，。;；:：、,\n\t\r ])",
+            ]
+            for pattern in context_patterns:
+                if re.search(pattern, raw):
+                    return scene_id
+            if re.search(rf"(?:在|到|回到|回去|去|来|进入|来到|回|进)\s*{re.escape(alias)}(?:的|里|中|前|后)?(?=$|[，。;；:：、,\n\t\r ])", raw):
+                return scene_id
+
+    return ""
+
+
+def _story_scene_candidate_titles() -> list[str]:
+    titles: list[str] = []
+    for scene_id in BOT3_SCENES:
+        title = (BOT3_SCENES[scene_id].get("title") or "").strip()
+        if title:
+            titles.append(title)
+    # Keep frequently used direct aliases from user prompts and persona discussions.
+    titles.extend(["书房", "正院大厅", "秋夜院卧室", "秋夜院/卧室", "大院正厅", "静书阁", "静书楼"])
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in titles:
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def _normalize_scene_text_to_id(text: str) -> str:
+    """Map free text scene answer to a valid BOT3 scene id."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+
+    for sid, scene in BOT3_SCENES.items():
+        title = (scene.get("title") or "").strip()
+        if raw == sid or raw == title:
+            return sid
+
+    # Remove explicit prefixes that may appear from parser.
+    cleaned = re.sub(r"^\s*[【\[]?目前场景(?:：|:)?\s*", "", raw)
+    cleaned = re.sub(r"^\s*新场景(?:：|:)?\s*", "", cleaned)
+    cleaned = cleaned.replace("】", "").replace("】", "").strip("。；;:： ")
+
+    for part in re.split(r"[，,。.;；\n\r/]", cleaned):
+        p = part.strip()
+        if not p:
+            continue
+        for sid, scene in BOT3_SCENES.items():
+            title = (scene.get("title") or "").strip()
+            if p == sid or p == title:
+                return sid
+
+    # Fallback to keyword matching if model returns a phrase with a location mention.
+    if "正院" in raw and "厅" in raw:
+        return "main_hall"
+    if "秋夜院" in raw and ("卧室" in raw or "房" in raw):
+        return "guest_room"
+    keyword_scene = _extract_scene_id_from_text(cleaned)
+    if keyword_scene:
+        return keyword_scene
+    for kw in _SCENE_KEYWORDS.values():
+        for alias in kw:
+            if alias in raw:
+                return _extract_scene_id_from_text(alias) or ""
+    return ""
+
+
+def _infer_scene_from_history(history: list[tuple[str, str]], xai_key: str = "", fallback_scene_id: str = "") -> str:
+    """Infer current scene from history using LLM and return scene id."""
+    xai_key = (xai_key or "").strip() or (os.environ.get("XAI_API_KEY") or "").strip()
+    if not xai_key:
+        return _normalize_story_scene(fallback_scene_id)
+
+    scene_lines = []
+    for idx, entry in enumerate(history[-6:], 1):
+        u, a = _entry_to_pair(entry)
+        scene_lines.append(f"第{idx}轮用户: {u or ''}")
+        scene_lines.append(f"第{idx}轮角色: {a or ''}")
+        scene_lines.append("")
+    scene_text = "\n".join(scene_lines).strip()
+    if not scene_text:
+        return _normalize_story_scene(fallback_scene_id)
+
+    candidates = "；".join(_story_scene_candidate_titles()) or "未知场景"
+    system_prompt = (
+        "你是游戏场景识别助手。只从给定候选场景中选择一个最匹配当前状态的场景。\n"
+        "只输出最终场景名，不要解释，不要附加任何其它文字。"
+    )
+    user_prompt = (
+        f"候选场景：{candidates}\n\n"
+        "根据最近对话判断目前人物所在的具体场所（室内外位置），并输出场景名。\n\n"
+        f"{scene_text}"
+    )
+    scene, err, _meta = _dp._chat_with_fallback_with_meta(
+        [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+        "grok",
+        xai_key,
+        max_tokens=120,
+        temperature=0.1,
+        timeout=45,
+    )
+    if err:
+        return _normalize_story_scene(fallback_scene_id)
+    scene = (scene or "").strip()
+    if not scene:
+        return _normalize_story_scene(fallback_scene_id)
+    return _normalize_scene_text_to_id(scene) or _normalize_story_scene(fallback_scene_id)
+
+
+def _extract_initial_scene() -> str:
+    initial_section = _extract_section_block(DEFAULT_PERSONA, "初始场景")
+    if not initial_section:
+        return ""
+    scene_id = _extract_scene_id_from_text(initial_section)
+    if scene_id:
+        return scene_id
+    return ""
+
+
+_PERSONA_INITIAL_SCENE = _extract_initial_scene()
+
 
 def _default_story_state() -> dict:
-    default_scene = "main_hall" if _bot_id == "bot_1" else "street"
+    default_scene = _get_default_story_scene()
     return {
         "current_scene": default_scene,
         "plot_stage": 0,
@@ -492,12 +741,49 @@ def _default_story_state() -> dict:
 
 
 def _get_default_story_scene() -> str:
+    fallback = "main_hall" if _bot_id == "bot_1" else "street"
+    return _normalize_story_scene(_PERSONA_INITIAL_SCENE or fallback)
+
+
+def _default_story_fallback_scene() -> str:
     return "main_hall" if _bot_id == "bot_1" else "street"
 
 
+def _story_state_scene_title(story_state: dict | None) -> str:
+    if not isinstance(story_state, dict):
+        return ""
+    scene_id = _normalize_story_scene(story_state.get("current_scene"))
+    return BOT3_SCENES.get(scene_id, {}).get("title", "")
+
+
+def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_reply: str) -> None:
+    if not isinstance(story_state, dict):
+        return
+    combined = f"{(user_msg or '').strip()}\n{(assistant_reply or '').strip()}".strip()
+    if not combined:
+        return
+    fallback_scene = _normalize_story_scene(story_state.get("current_scene"))
+    target_scene = _infer_scene_from_history([(user_msg, assistant_reply)], fallback_scene_id=fallback_scene)
+    if not target_scene:
+        target_scene = _extract_scene_id_from_text(combined)
+    target_scene = _normalize_story_scene(target_scene or fallback_scene)
+    if not target_scene:
+        return
+    target_title = BOT3_SCENES.get(target_scene, {}).get("title", "")
+    if not target_title:
+        return
+    current_scene = _normalize_story_scene(story_state.get("current_scene"))
+    if target_scene == current_scene:
+        return
+    story_state["current_scene"] = target_scene
+    story_state["recent_events"] = story_state.get("recent_events", [])[-8:]
+    story_state["recent_events"].append(f"场景切换到{target_title}")
+    story_state["recent_events"] = story_state["recent_events"][-8:]
+
+
 def _normalize_story_scene(scene_id: object) -> str:
-    scene = (scene_id or "").strip() if isinstance(scene_id, str) else _get_default_story_scene()
-    return scene if scene in BOT3_SCENES else _get_default_story_scene()
+    scene = (scene_id or "").strip() if isinstance(scene_id, str) else _default_story_fallback_scene()
+    return scene if scene in BOT3_SCENES else _default_story_fallback_scene()
 
 
 def _sanitize_story_state(raw: object) -> dict:
@@ -571,40 +857,13 @@ def _bot3_runtime_prompt(story_state: dict) -> str:
 
 
 def _bot3_progress_header(actions: list[dict], state_before: dict, state_after: dict) -> str:
-    if not actions:
-        return "【剧情推进】未触发，继续沿用当前剧情。"
-
-    details: list[str] = []
-    for action in actions:
-        if not isinstance(action, dict):
-            continue
-        action_type = action.get("type")
-        if action_type == "MOVE_SCENE":
-            target = action.get("target_scene")
-            if isinstance(target, str) and target in BOT3_SCENES:
-                title = BOT3_SCENES[target].get("title", target)
-                details.append(f"触发场景切换：{title}")
-                continue
-            details.append("触发场景切换：未知场景")
-            continue
-
-        if action_type == "ADVANCE_PLOT":
-            hook = str(action.get("hook") or "").strip()
-            if hook:
-                details.append(f"触发剧情推进：{hook}")
-            else:
-                details.append("触发剧情推进：情节自然延续")
-
-    if not details:
-        return "【剧情推进】未触发可读动作，保持当前剧情。"
-
-    # Add a concrete result hint when possible.
-    before_scene = BOT3_SCENES.get(_normalize_story_scene(state_before.get("current_scene")), {}).get("title", "street")
-    after_scene = BOT3_SCENES.get(_normalize_story_scene(state_after.get("current_scene")), {}).get("title", "street")
-    if before_scene != after_scene:
-        details.append(f"场景结果：{before_scene} -> {after_scene}")
-
-    return "【剧情推进】" + "；".join(details)
+    before_scene = BOT3_SCENES.get(_normalize_story_scene(state_before.get("current_scene")), {}).get("title", "")
+    after_scene = BOT3_SCENES.get(_normalize_story_scene(state_after.get("current_scene")), {}).get("title", "")
+    if not before_scene:
+        before_scene = "未知场景"
+    if not after_scene:
+        after_scene = before_scene
+    return f"【剧情推进】目前场景-{before_scene}；新场景-{after_scene}"
 
 # --- Configuration HTML (mask secrets: show only set/not set or last 4 chars) ---
 _SECRET_KEYS = frozenset({"TELEGRAM_BOT_TOKEN", "XAI_API_KEY", "OPENAI_API_KEY", "GROK_API_KEY", "DASHSCOPE_API_KEY"})
@@ -723,7 +982,7 @@ def _build_config() -> dict:
         commands["/snap"] = f"Generate Visual Snapshot (story + {_dp.SNAP_NUM_IMAGES} images) from the last 2 turns + context."
         if _bot_id in {"bot_1", "bot_3"}:
             commands["/self"] = "Generate a stylized self-portrait image that matches the active persona."
-            commands["/now"] = "Generate 2 now images from last 2 rounds: Spice and Regular."
+            commands["/now"] = "Generate 2 now images from current status: Spice and Regular."
 
     return {
         "env": env,
@@ -862,11 +1121,20 @@ def _load_states() -> dict:
                 raw_note = ""
             if not isinstance(draft_note, str):
                 draft_note = ""
+            last_now_raw = v.get("last_now_visual_fields")
+            if not isinstance(last_now_raw, dict):
+                last_now_raw = {}
+            last_now_visual_fields = {
+                "character_desc_and_attire": _as_str(last_now_raw.get("character_desc_and_attire")),
+                "expression_pose": _as_str(last_now_raw.get("expression_pose")),
+                "scene_info": _as_str(last_now_raw.get("scene_info")),
+            }
             out[cid] = {
                 "history": history,
                 "character_prompt": prompt,
                 "last_snap_entry_count": last_snap,
                 "story_state": story_state,
+                "last_now_visual_fields": last_now_visual_fields,
                 "bot4_raw_note": raw_note,
                 "bot4_draft_note": draft_note,
                 "bot4_mode": mode,
@@ -889,6 +1157,20 @@ def _save_states() -> None:
                 "last_snap_entry_count": state.get("last_snap_entry_count"),
             }
             if IS_BOT_STORY_ENABLED:
+                last_now = state.get("last_now_visual_fields") or {}
+                if isinstance(last_now, dict):
+                    raw[str(cid)]["last_now_visual_fields"] = {
+                        "character_desc_and_attire": _as_str(last_now.get("character_desc_and_attire")),
+                        "expression_pose": _as_str(last_now.get("expression_pose")),
+                        "scene_info": _as_str(last_now.get("scene_info")),
+                    }
+                else:
+                    raw[str(cid)]["last_now_visual_fields"] = {
+                        "character_desc_and_attire": "",
+                        "expression_pose": "",
+                        "scene_info": "",
+                    }
+            if IS_BOT_STORY_ENABLED:
                 raw[str(cid)]["story_state"] = _sanitize_story_state(state.get("story_state"))
             if IS_BOT4:
                 raw[str(cid)]["bot4_raw_note"] = state.get("bot4_raw_note") or ""
@@ -901,16 +1183,15 @@ def _save_states() -> None:
         pass
 
 
-from telegram import InputMediaPhoto, Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-from telegram.error import NetworkError
-
 user_states = {}
 user_states.update(_load_states())
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 TELEGRAM_MAX_CAPTION_LENGTH = 1024
 TELEGRAM_SEND_TIMEOUT_SEC = float(os.environ.get("TELEGRAM_SEND_TIMEOUT_SEC", "20").strip() or 20)
+SNAP_GENERATION_TIMEOUT_SEC = float(
+    os.environ.get("SNAP_GENERATION_TIMEOUT_SEC", "300").strip() or 300
+)
 
 
 def _log(msg: str) -> None:
@@ -992,9 +1273,22 @@ def get_state(chat_id: int):
             "character_prompt": DEFAULT_PERSONA,
             "last_snap_entry_count": None,
             "story_state": _default_story_state() if IS_BOT_STORY_ENABLED else None,
+            "last_now_visual_fields": {
+                "character_desc_and_attire": "",
+                "expression_pose": "",
+                "scene_info": "",
+            },
         }
     elif IS_BOT_STORY_ENABLED and not isinstance(user_states[chat_id].get("story_state"), dict):
         user_states[chat_id]["story_state"] = _default_story_state()
+    last_now = user_states[chat_id].get("last_now_visual_fields")
+    if not isinstance(last_now, dict):
+        last_now = {}
+    user_states[chat_id]["last_now_visual_fields"] = {
+        "character_desc_and_attire": _as_str(last_now.get("character_desc_and_attire")),
+        "expression_pose": _as_str(last_now.get("expression_pose")),
+        "scene_info": _as_str(last_now.get("scene_info")),
+    }
     if IS_BOT4:
         if not isinstance(user_states[chat_id].get("bot4_mode"), str):
             user_states[chat_id]["bot4_mode"] = "idle"
@@ -2323,11 +2617,57 @@ def _history_to_entries(history: list) -> list[dict]:
     return [{"user": u, "assistant": a} for u, a in history]
 
 
+def _entry_to_pair(entry: Any) -> tuple[str, str]:
+    """Normalize a conversation entry into (user, assistant)."""
+    if isinstance(entry, tuple):
+        if len(entry) >= 2:
+            return (str(entry[0] or ""), str(entry[1] or ""))
+        if len(entry) == 1:
+            return (str(entry[0] or ""), "")
+        return "", ""
+    if isinstance(entry, dict):
+        return (str(entry.get("user", "") or ""), str(entry.get("assistant", "") or ""))
+    return "", ""
+
+
+def _normalize_grok_meta(raw_meta: dict[str, Any] | None) -> dict[str, str]:
+    """Normalize Grok metadata dict to keys used by image/prompt records."""
+    if not isinstance(raw_meta, dict):
+        return {}
+    out: dict[str, str] = {}
+    rid = raw_meta.get("grok_response_id") or raw_meta.get("response_id") or ""
+    sid = raw_meta.get("grok_session_id") or raw_meta.get("session_id") or ""
+    if rid:
+        out["grok_response_id"] = str(rid)
+    if sid:
+        out["grok_session_id"] = str(sid)
+    return out
+
+
 def _imagegen_log_file() -> Path:
     """Return per-bot path for image-generation prompt logs."""
     if _bot_id:
         return _script_dir / "personas" / _bot_id / "ImageGen.json"
     return _script_dir / "personas" / "ImageGen.json"
+
+
+def _repair_semicolon_split_text(text: str) -> str:
+    """Fix malformed text where text gets split by '；' between nearly every character."""
+    t = (text or "").strip()
+    if not t:
+        return t
+    t = re.sub(r"\s*；\s*", "；", t)
+    t = re.sub(r"；{2,}", "；", t)
+
+    chunks = [x.strip() for x in t.split("；") if x.strip()]
+    if len(chunks) < 12:
+        return t
+    single_char_count = sum(1 for chunk in chunks if len(chunk) == 1)
+    if single_char_count >= int(len(chunks) * 0.88):
+        merged = "".join(chunks)
+        if merged:
+            return merged
+    return t
 
 
 def _append_image_prompt_record(trigger: str, prompt: str, extra: dict[str, Any] | None = None) -> None:
@@ -2346,6 +2686,26 @@ def _append_image_prompt_record(trigger: str, prompt: str, extra: dict[str, Any]
                 records = loaded
         except Exception:
             records = []
+    if records:
+        repaired_records = []
+        did_repair = False
+        for rec in records:
+            if not isinstance(rec, dict):
+                repaired_records.append(rec)
+                continue
+            repaired = dict(rec)
+            changed = False
+            for k in ("character_desc_and_attire", "expression_pose", "scene_info"):
+                if isinstance(repaired.get(k), str):
+                    fixed = _repair_semicolon_split_text(repaired[k])
+                    if fixed != repaired[k]:
+                        repaired[k] = fixed
+                        changed = True
+            if changed:
+                did_repair = True
+            repaired_records.append(repaired)
+        if did_repair:
+            records = repaired_records
 
     record: dict[str, Any] = {
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -2353,7 +2713,15 @@ def _append_image_prompt_record(trigger: str, prompt: str, extra: dict[str, Any]
         "prompt": (prompt or "").strip(),
     }
     if extra:
-        record.update({k: v for k, v in extra.items() if isinstance(k, str)})
+        clean_extra = {}
+        for k, v in extra.items():
+            if not isinstance(k, str):
+                continue
+            if k in {"character_desc_and_attire", "expression_pose", "scene_info"} and isinstance(v, str):
+                clean_extra[k] = _repair_semicolon_split_text(v)
+            else:
+                clean_extra[k] = v
+        record.update(clean_extra)
     records.append(record)
 
     try:
@@ -2362,14 +2730,351 @@ def _append_image_prompt_record(trigger: str, prompt: str, extra: dict[str, Any]
         pass
 
 
+def _as_str(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float)):
+        return str(value).strip()
+    return ""
+
+
+_NOW_UNKNOWN_VALUE = "未明确提及"
+
+
+def _is_unknown_now_value(value: object) -> bool:
+    if not isinstance(value, str):
+        return True
+    text = value.strip()
+    return not text or text == _NOW_UNKNOWN_VALUE
+
+
+def _normalize_now_visual_fields(raw: Any) -> dict[str, str]:
+    values = {
+        "character_desc_and_attire": "",
+        "expression_pose": "",
+        "scene_info": "",
+    }
+    if not isinstance(raw, dict):
+        return values
+    for key in values:
+        v = raw.get(key)
+        if isinstance(v, str):
+            values[key] = v.strip()
+    return values
+
+
+def _coalesce_now_fields(
+    latest: dict[str, str],
+    prior: dict[str, str] | None,
+) -> dict[str, str]:
+    merged = {
+        "character_desc_and_attire": "",
+        "expression_pose": _NOW_UNKNOWN_VALUE,
+        "scene_info": "",
+    }
+    prior_fields = _normalize_now_visual_fields(prior)
+
+    latest_desc = (latest.get("character_desc_and_attire") or "").strip()
+    if latest_desc and not _is_unknown_now_value(latest_desc):
+        merged["character_desc_and_attire"] = latest_desc
+    elif latest_desc == _NOW_UNKNOWN_VALUE and prior_fields.get("character_desc_and_attire"):
+        merged["character_desc_and_attire"] = prior_fields["character_desc_and_attire"]
+    else:
+        merged["character_desc_and_attire"] = _NOW_UNKNOWN_VALUE
+
+    latest_expr = (latest.get("expression_pose") or "").strip()
+    if latest_expr and not _is_unknown_now_value(latest_expr):
+        merged["expression_pose"] = latest_expr
+    elif latest_expr == _NOW_UNKNOWN_VALUE and prior_fields.get("expression_pose"):
+        merged["expression_pose"] = prior_fields["expression_pose"]
+    else:
+        merged["expression_pose"] = _NOW_UNKNOWN_VALUE
+
+    latest_scene = (latest.get("scene_info") or "").strip()
+    if latest_scene and not _is_unknown_now_value(latest_scene):
+        merged["scene_info"] = latest_scene
+    else:
+        merged["scene_info"] = (prior_fields.get("scene_info") or "").strip()
+    return merged
+
+
+def _build_now_notes_from_fields(fields: dict[str, str]) -> str:
+    parsed = _normalize_now_visual_fields(fields)
+    parts = [
+        f"character_desc_and_attire: {parsed['character_desc_and_attire'] or _NOW_UNKNOWN_VALUE}",
+        f"expression_pose: {parsed['expression_pose'] or _NOW_UNKNOWN_VALUE}",
+    ]
+    if parsed.get("scene_info"):
+        parts.append(f"scene_info: {parsed['scene_info']}")
+    return "\n".join(parts)
+
+
+def _parse_visual_notes_fields(visual_notes: str) -> dict[str, str]:
+    """Split extracted visual notes into standard fields."""
+
+    def _repair_split_chars(text: str) -> str:
+        """Fix rare malformed outputs like `人；物；1；：；秋；霜；...` into normal text."""
+        t = (text or "").strip()
+        if "；" not in t:
+            return t
+        chunks = [x.strip() for x in t.split("；") if x.strip()]
+        if len(chunks) < 12:
+            return t
+        single_char_count = sum(1 for c in chunks if len(c) == 1)
+        if single_char_count < int(len(chunks) * 0.9):
+            return t
+        merged = "".join(chunks)
+        return merged if merged else t
+
+    def _as_text(value: object) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, (int, float)):
+            return str(value).strip()
+        if isinstance(value, (list, tuple)):
+            vals = [_as_text(v) for v in value]
+            return "；".join([v for v in vals if v]).strip()
+        if isinstance(value, dict):
+            # Preserve stable string members if model encodes nested structures.
+            for k in ("detail", "value", "text", "content"):
+                if k in value and isinstance(value[k], str) and value[k].strip():
+                    return value[k].strip()
+        return ""
+
+    def _coalesce_output(text: str) -> str:
+        text = _repair_split_chars((text or "").strip())
+        if not text:
+            return ""
+        return _extract_from_section(text, ["。", ".", "!", "！", "?", "？"])
+
+    def _extract_from_section(section: str, keys: list[str]) -> str:
+        text = (section or "").strip()
+        if not text:
+            return ""
+        # Keep paragraph-level richness and support multi-person blocks.
+        lines = []
+        for line in text.replace("\r", "").split("\n"):
+            line = line.strip()
+            if line:
+                lines.append(line)
+        if not lines:
+            return ""
+        joined = "；".join(_dedupe_fields(lines))
+        return _repair_split_chars(joined)
+
+    def _normalize_list(items: list[str]) -> list[str]:
+        seen = set()
+        out: list[str] = []
+        if not isinstance(items, list):
+            try:
+                items = list(items)
+            except Exception:
+                return []
+        for item in items:
+            item = (item or "").strip()
+            if not item or item in seen:
+                continue
+            seen.add(item)
+            out.append(item)
+        return out
+
+    def _dedupe_fields(values: list[str]) -> str:
+        return "；".join(_normalize_list(values))
+
+    def _build_clothing_summary(attire_text: str) -> str:
+        text = (attire_text or "").strip()
+        if not text:
+            return ""
+
+        fabrics = [
+            "真丝", "丝绸", "丝缎", "绸缎", "绸", "雪纺", "蕾丝", "天鹅绒", "亚麻", "棉", "牛仔", "皮革",
+            "锦缎", "缎", "薄纱", "纱", "毛呢", "绒", "氨纶", "蕾丝", "塑身",
+            "satin", "silk", "lace", "cotton", "denim", "leather", "cashmere"
+        ]
+        color_words = [
+            "黑", "白", "红", "绿", "蓝", "黄", "紫", "粉", "橙", "灰", "米", "咖啡", "金", "银", "金色", "银色",
+            "宝蓝", "胭脂", "象牙", "米白", "奶白", "豆沙", "酒红", "墨绿", "翡翠", "墨蓝", "藏蓝", "薄荷",
+        ]
+        print_words = ["碎花", "花纹", "花色", "格纹", "格子", "条纹", "条纹", "波点", "印花", "提花", "拼接", "刺绣", "绣花", "缎面"]
+        outfits = [
+            "旗袍", "连衣裙", "长裙", "短裙", "上衣", "衬衫", "外套", "大衣", "风衣", "和服", "汉服", "袍",
+            "吊带", "丝袜", "长袜", "短袖", "长袖", "连体", "披风", "外衣", "礼服", "马甲", "睡衣", "内衣",
+            "吊带裙", "短裙", "长筒", "靴", "高跟", "鞋", "裤", "蕾丝", "胸罩", "胸衣", "连体裤", "短裤", "裤裙"
+        ]
+
+        found_fabrics = [x for x in fabrics if x in text]
+        found_colors = [x for x in color_words if x in text]
+        found_prints = [x for x in print_words if x in text]
+        found_outfits = [x for x in outfits if x in text]
+
+        detail_parts = []
+        if found_outfits:
+            detail_parts.append("服装种类：" + _dedupe_fields(found_outfits))
+        if found_fabrics:
+            detail_parts.append("面料：" + _dedupe_fields(found_fabrics))
+        if found_colors:
+            detail_parts.append("颜色：" + _dedupe_fields(found_colors))
+        if found_prints:
+            detail_parts.append("花色：" + _dedupe_fields(found_prints))
+        if detail_parts:
+            return f"{text}；{'；'.join(detail_parts)}"
+        return text
+
+    def _extract_scene_place(scene_text: str) -> str:
+        text = (scene_text or "").strip()
+        if not text:
+            return ""
+        places = [
+            "静书阁", "书房", "卧室", "客厅", "阳台", "厨房", "卫生间", "浴室", "餐厅", "办公室", "走廊", "车内",
+            "车厢", "公交", "地铁", "街道", "公园", "庭院", "庭园", "屋外", "室外", "海边", "海滩", "酒店", "旅馆",
+            "酒店大堂", "图书馆", "咖啡馆", "咖啡厅", "酒吧", "商场", "电影院", "健身房", "阳台", "露台", "露天",
+            "花园", "湖边", "泳池", "阁楼", "寝室", "起居室", "阳间", "门厅", "玄关", "庭前"
+        ]
+        for p in places:
+            if p in text:
+                return p
+        if "在" in text:
+            m = re.search(r"在([^\n，。！？;；,.!?]*)", text)
+            if m and m.group(1).strip():
+                return m.group(1).strip().split("，")[0].split("。")[0].strip()
+        return _extract_from_section(text, ["。", ".", "!", "！", "?", "？"])
+
+    text = (visual_notes or "").strip()
+    if not text:
+        return {
+            "character_desc_and_attire": "未明确提及",
+            "expression_pose": "未明确提及",
+            "scene_info": "",
+        }
+
+    # Prefer JSON output from the upgraded extractor.
+    try:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            payload = json.loads(text[start : end + 1])
+            if isinstance(payload, dict):
+                desc_raw = _as_text(
+                    payload.get(
+                        "character_desc_and_attire",
+                        payload.get("character_desc", payload.get("人物描述与服饰", "")),
+                    )
+                )
+                expr_raw = _as_text(
+                    payload.get(
+                        "expression_pose",
+                        payload.get("expression_pose_and_action", payload.get("情绪与表情", "")),
+                    )
+                )
+                scene_raw = _as_text(payload.get("scene_info", payload.get("场景", "")))
+                parsed = {
+                    "character_desc_and_attire": _coalesce_output(desc_raw),
+                    "expression_pose": _coalesce_output(expr_raw),
+                    "scene_info": _coalesce_output(scene_raw),
+                }
+                if not parsed["character_desc_and_attire"]:
+                    parsed["character_desc_and_attire"] = "未明确提及"
+                if not parsed["expression_pose"]:
+                    parsed["expression_pose"] = "未明确提及"
+                return parsed
+    except Exception:
+        pass
+
+    # Backward-compatible path for older non-JSON extractor outputs.
+    pattern = re.compile(
+        r"^(人物描述与服饰|人物描述|服饰|情绪与表情|表情|动作与姿势|表情与动作|场景)\s*[:：]\s*([\s\S]*?)(?=^(?:人物描述与服饰|人物描述|服饰|情绪与表情|表情|动作与姿势|表情与动作|场景)\s*[:：]|\Z)",
+        re.DOTALL | re.MULTILINE,
+    )
+    matches = {
+        "人物描述与服饰": "",
+        "人物描述": "",
+        "服饰": "",
+        "情绪与表情": "",
+        "表情": "",
+        "动作与姿势": "",
+        "表情与动作": "",
+        "场景": "",
+    }
+    for match in pattern.finditer(f"{text}\n"):
+        label = (match.group(1) or "").strip()
+        value = (match.group(2) or "").strip()
+        if label in ("人物描述", "人物描述与服饰"):
+            prev = matches["人物描述"]
+            matches["人物描述"] = f"{prev}\n{value}".strip() if prev else value
+            if label == "人物描述与服饰":
+                matches["人物描述与服饰"] = matches["人物描述"]
+        elif label == "服饰":
+            prev = matches["服饰"]
+            matches["服饰"] = f"{prev}\n{value}".strip() if prev else value
+        elif label in ("情绪与表情", "表情"):
+            prev = matches["情绪与表情"]
+            matches["情绪与表情"] = f"{prev}\n{value}".strip() if prev else value
+        elif label in ("动作与姿势", "表情与动作"):
+            prev = matches["动作与姿势"]
+            matches["动作与姿势"] = f"{prev}\n{value}".strip() if prev else value
+        elif label == "场景":
+            matches["场景"] = value
+
+    if not any(matches.values()):
+        # Fallback: keep only raw blocks by labels if model output is compressed.
+        for k in ("人物描述与服饰", "人物描述", "服饰", "情绪与表情", "表情", "动作与姿势", "表情与动作", "场景"):
+            m = re.search(rf"{re.escape(k)}\s*[:：]\s*([\s\S]*?)(?=\n[^\n]*[:：]|\Z)", text)
+            if m:
+                matches[k] = m.group(1).strip()
+
+    character_desc = _extract_from_section(
+        matches.get("人物描述", "") or matches.get("人物描述与服饰", ""),
+        ["。", ".", "!", "！", "?", "？"],
+    )
+    attitude = _extract_from_section(
+        matches.get("服饰", ""),
+        ["。", ".", "!", "！", "?", "？"],
+    )
+    emotion = _extract_from_section(
+        matches.get("情绪与表情", "") or matches.get("表情", ""),
+        ["。", ".", "!", "！", "?", "？"],
+    )
+    pose = _extract_from_section(
+        matches.get("动作与姿势", "") or matches.get("表情与动作", ""),
+        ["。", ".", "!", "！", "?", "？"],
+    )
+    scene = _extract_from_section(matches.get("场景", ""), ["。", ".", "!", "！", "?", "？"])
+    character_desc = _dedupe_fields([character_desc]) if character_desc else ""
+    scene_info = _extract_scene_place(scene)
+    char_desc = []
+    if character_desc:
+        char_desc.append(f"人物描述：{character_desc}")
+    if attitude:
+        char_desc.append(f"服饰：{_build_clothing_summary(attitude)}")
+    result = {
+        "character_desc_and_attire": _coalesce_output("；".join(char_desc)),
+        "expression_pose": "；".join(x for x in (
+            (f"情绪与表情：{emotion}" if emotion else ""),
+            (f"身体动作与姿势：{pose}" if pose else ""),
+        ) if x),
+        "scene_info": _coalesce_output(scene_info),
+    }
+    if not result["character_desc_and_attire"]:
+        result["character_desc_and_attire"] = "未明确提及"
+    if not result["expression_pose"]:
+        result["expression_pose"] = "未明确提及"
+    return result
+
+
 def _run_snap_to_completion(entries: list, character_prompt: str, xai_key: str, last_snap_entry_count: int | None = None):
     """Sync: consume run_snap, return (gallery_list, story, error_msg, new_snap_count). error_msg is None on success; new_snap_count is len(entries) on success for caller to persist."""
     last_status = ""
     snap_backend = (os.environ.get("SNAP_CHAT_BACKEND", "grok") or "grok").strip().lower()
     if snap_backend not in {"grok", "lan"}:
         snap_backend = "grok"
+    # Keep /snap log fields empty by design; only /now needs recent-round visual extraction.
+    snap_visual_fields = {"character_desc_and_attire": "", "expression_pose": "", "scene_info": ""}
+
     def _log_snap_prompt(trigger: str, prompt: str, extra: dict[str, Any] | None = None) -> None:
-        _append_image_prompt_record(trigger, prompt, extra)
+        merged = dict(snap_visual_fields)
+        if extra and isinstance(extra, dict):
+            merged.update(extra)
+        _append_image_prompt_record(trigger, prompt, merged)
     for gallery_list, status_msg, _, story in run_snap(
         [], character_prompt, snap_backend, xai_key, entries=entries, last_snap_entry_count=last_snap_entry_count,
         prompt_logger=_log_snap_prompt
@@ -2715,62 +3420,72 @@ def _extract_identity_background(text: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def _extract_now_visual_notes(
-    last_2_rounds: list[tuple[str, str]],
+def _extract_now_visual_notes_from_llm(
+    character_prompt: str,
     identity_background: str,
+    history: list[tuple[str, str]] | None = None,
+    scene_title: str = "",
     chat_backend: str = "grok",
     xai_key: str = "",
-) -> tuple[str, str]:
-    """Extract detailed visual notes from recent conversation for image prompts."""
-    if not last_2_rounds:
-        return "", "No conversation yet. Chat at least 2 turns first."
-    if len(last_2_rounds) < 2:
-        return "", "No enough conversation context for now."
-
-    turns = []
-    for idx, (u, a) in enumerate(last_2_rounds, 1):
+) -> tuple[str, str, dict[str, str]]:
+    """Ask LLM directly for current state used by /now (attire + expression/pose)."""
+    turns: list[str] = []
+    for idx, (user_msg, assistant_msg) in enumerate(history or [], 1):
+        user_msg = (user_msg or "").strip()
+        assistant_msg = (assistant_msg or "").strip()
+        if not user_msg and not assistant_msg:
+            continue
         turns.append(f"Round {idx}:")
-        turns.append(f"User: {u or ''}")
-        turns.append(f"Assistant: {a or ''}")
+        if user_msg:
+            turns.append(f"User: {user_msg}")
+        if assistant_msg:
+            turns.append(f"Assistant: {assistant_msg}")
         turns.append("")
-    dialogue = "\n".join(turns).strip()
+    dialogue = "\n".join(turns).strip() if turns else "No conversation history available."
 
     system = (
-        "You are a visual scene extractor for image generation.\n"
-        "From two-turn dialogue, extract concrete and detailed visual cues.\n"
-        "Prioritize the following: character appearance, clothing, expression, movement/pose, and scene details."
+        "你是 /now 的角色状态抽取器，请仅输出严格 JSON 对象，不要有任何额外说明、Markdown 或代码块。\n"
+        "必须返回字段：character_desc_and_attire, expression_pose。\n"
+        "character_desc_and_attire 必须细致回答当前角色穿着的衣服、面料、颜色、花色。\n"
+        "expression_pose 必须细致回答当前情绪、表情细节、身体具体动作与姿势。\n"
+        "都必须返回非空字符串。"
     )
     user = (
-        f"Persona identity background:\n{identity_background or 'No explicit background section found.'}\n\n"
-        f"Conversation:\n{dialogue}\n\n"
-        "Output 5 labeled sections only (each in one paragraph):\n"
-        "人物描述:\n服饰:\n表情:\n动作与姿势:\n场景:"
+        "请基于以下信息直接给出当前状态：\n"
+        f"角色提示词：{character_prompt.strip() or '未提供'}\n"
+        f"身份背景：{identity_background or '未提供'}\n"
+        f"当前场景（场景跟踪）：{scene_title or '未明确'}\n"
+        "对话上下文：\n"
+        f"{dialogue}\n\n"
+        "返回严格 JSON：{\"character_desc_and_attire\":\"...\",\"expression_pose\":\"...\"}"
     )
 
-    prompt, err = _dp._chat_with_fallback(
+    notes, err, meta = _dp._chat_with_fallback_with_meta(
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         chat_backend,
         xai_key,
-        max_tokens=300,
+        max_tokens=360,
         temperature=0.2,
         timeout=60,
     )
     if err:
-        return "", f"Failed to extract /now scene notes: {err}"
-    prompt = (prompt or "").strip()
-    if not prompt:
-        return "", "Failed to extract visual notes from conversation."
-    return prompt, ""
+        return "", f"Failed to extract /now scene notes: {err}", {}
+    notes = (notes or "").strip()
+    if not notes:
+        return "", "Failed to extract visual notes from conversation.", {}
+    return notes, "", _normalize_grok_meta(meta)
 
 
 def _build_now_prompt(
     character_prompt: str,
     identity_background: str,
     visual_notes: str,
+    character_desc_and_attire: str = "",
+    expression_pose: str = "",
     mode: str,
     chat_backend: str = "grok",
     xai_key: str = "",
-) -> tuple[str, str]:
+) -> tuple[str, str, dict[str, str]]:
     """Generate one prompt in Spice or Regular mode for now command."""
     if not (character_prompt or "").strip():
         return "", "No character prompt."
@@ -2788,6 +3503,11 @@ def _build_now_prompt(
             "Regular mode: artistic but restrained, elegant, and cinematic."
         )
 
+    fixed_outfit_line = (character_desc_and_attire or "").strip()
+    fixed_expression_anchor = (expression_pose or "").strip()
+    if not fixed_outfit_line:
+        fixed_outfit_line = "use the extracted character attire as is"
+
     system = (
         "You are an image prompt writer for high-quality character scene generation.\n"
         "Create one English prompt for xAI Imagine.\n"
@@ -2804,13 +3524,20 @@ def _build_now_prompt(
         f"{character_prompt.strip()}\n\n"
         "Persona identity background:\n"
         f"{identity_background or 'not provided'}\n\n"
+        "Cross-mode hard constraints:\n"
+        "- Clothing/outfit must stay the same between Spice and Regular outputs; no garment, fabric, color, pattern, or accessory replacement.\n"
+        f"- Outfit anchor terms to preserve exactly: {fixed_outfit_line}\n"
+        "- Allowed differences: expression micro-details, emotion, gesture, pose dynamics, camera framing, and explicitness level.\n"
+        "- Allowed exposure differences must only come from pose/angles, not from changing the base outfit.\n"
+        "- No major redesigns of neckline, silhouette, waistline, sleeve/leg length, or dress/bust/top style across modes.\n\n"
         "Extracted visual notes:\n"
         f"{visual_notes}\n\n"
+        f"Extracted expression/pose baseline (for Stable outfit mode): {fixed_expression_anchor}\n\n"
         "Build one high-quality English image prompt. Spice and Regular must differ in framing, "
         "distance, or action."
     )
 
-    prompt, err = _dp._chat_with_fallback(
+    prompt, err, meta = _dp._chat_with_fallback_with_meta(
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         chat_backend,
         xai_key,
@@ -2819,14 +3546,14 @@ def _build_now_prompt(
         timeout=60,
     )
     if err:
-        return "", f"Prompt generation failed: {err}"
+        return "", f"Prompt generation failed: {err}", {}
     prompt = (prompt or "").strip()
     if not prompt:
-        return "", "Prompt generation returned empty content."
-    return prompt, ""
+        return "", "Prompt generation returned empty content.", {}
+    return prompt, "", _normalize_grok_meta(meta)
 
 
-def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai_key: str = "") -> tuple[str, str]:
+def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai_key: str = "") -> tuple[str, str, dict[str, str]]:
     if not (character_prompt or "").strip():
         return "", "No character prompt."
     system = (
@@ -2866,7 +3593,7 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
             f"{persona_part}\n\n"
         )
     try:
-        prompt, err = _dp._chat_with_fallback(
+        prompt, err, meta = _dp._chat_with_fallback_with_meta(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             chat_backend,
             xai_key,
@@ -2875,13 +3602,13 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
             timeout=60,
         )
         if err:
-            return "", f"Prompt generation failed: {err}"
+            return "", f"Prompt generation failed: {err}", {}
         prompt = (prompt or "").strip()
         if not prompt:
-            return "", "Prompt generation returned empty content."
-        return prompt, ""
+            return "", "Prompt generation returned empty content.", {}
+        return prompt, "", _normalize_grok_meta(meta)
     except Exception as exc:
-        return "", f"Prompt generation failed: {exc!s}"
+        return "", f"Prompt generation failed: {exc!s}", {}
 
 
 def _now_portrait_prompt(
@@ -3024,47 +3751,90 @@ def _now_shared_style_prompt(
         return "", f"Shared style generation failed: {exc!s}"
 
 
-def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, str]]) -> tuple[list[str], str]:
-    """Generate 2 different images from persona + last 2 rounds. Returns (paths, err)."""
+def _generate_now_image(
+    character_prompt: str,
+    history: list[tuple[str, str]],
+    story_state: dict | None = None,
+    prior_now_fields: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str], str]:
+    """Generate 2 different images from persona + current conversation state."""
     if _bot_id not in {"bot_1", "bot_3"}:
-        return [], "This bot does not support /now."
+        return [], {"character_desc_and_attire": _NOW_UNKNOWN_VALUE, "expression_pose": _NOW_UNKNOWN_VALUE, "scene_info": ""}, "This bot does not support /now."
     chat_backend = "grok"
     xai_key = (os.environ.get("XAI_API_KEY") or "").strip()
     if not xai_key:
-        return [], "Missing XAI_API_KEY."
+        return [], {"character_desc_and_attire": _NOW_UNKNOWN_VALUE, "expression_pose": _NOW_UNKNOWN_VALUE, "scene_info": ""}, "Missing XAI_API_KEY."
 
     identity_background = _extract_identity_background(character_prompt)
-    visual_notes, err = _extract_now_visual_notes(
-        last_2_rounds,
+    fallback_scene = _story_state_scene_title(story_state)
+    visual_notes, err, visual_meta = _extract_now_visual_notes_from_llm(
+        character_prompt,
         identity_background,
+        history,
+        fallback_scene,
         chat_backend,
         xai_key,
     )
     if err:
-        return [], err
+        return [], {"character_desc_and_attire": _NOW_UNKNOWN_VALUE, "expression_pose": _NOW_UNKNOWN_VALUE, "scene_info": fallback_scene}, f"{err}"
 
     paths = []
+    now_visual_fields = _normalize_now_visual_fields(
+        {
+            "character_desc_and_attire": _NOW_UNKNOWN_VALUE,
+            "expression_pose": _NOW_UNKNOWN_VALUE,
+            "scene_info": fallback_scene,
+        }
+    )
+    prior_now_fields = _normalize_now_visual_fields(prior_now_fields)
+    try:
+        parsed_fields = _parse_visual_notes_fields(visual_notes or "")
+        if isinstance(parsed_fields, dict):
+            now_visual_fields = _coalesce_now_fields(
+                _normalize_now_visual_fields(parsed_fields),
+                prior_now_fields,
+            )
+            now_visual_fields["scene_info"] = fallback_scene
+    except Exception:
+        now_visual_fields = _coalesce_now_fields({}, prior_now_fields)
+        now_visual_fields["scene_info"] = fallback_scene
+
+    now_notes = _build_now_notes_from_fields(now_visual_fields)
+
     for i, mode in enumerate(("Spice", "Regular"), 1):
-        prompt, err = _build_now_prompt(
+        prompt, err, prompt_meta = _build_now_prompt(
             chat_backend=chat_backend,
             xai_key=xai_key,
             mode=mode,
             character_prompt=character_prompt,
             identity_background=identity_background,
-            visual_notes=visual_notes,
+            visual_notes=now_notes,
+            character_desc_and_attire=now_visual_fields.get("character_desc_and_attire", ""),
+            expression_pose=now_visual_fields.get("expression_pose", ""),
         )
         if err:
-            return [], f"{mode} prompt failed: {err}"
+            return [], now_visual_fields, f"{mode} prompt failed: {err}"
+        if not prompt_meta:
+            prompt_meta = visual_meta
         try:
-            _append_image_prompt_record("/now", prompt, extra={"mode": mode, "image_index": i})
+            _append_image_prompt_record(
+                "/now",
+                prompt,
+                extra={
+                    "mode": mode,
+                    "image_index": i,
+                    **_normalize_grok_meta(prompt_meta),
+                    **now_visual_fields,
+                },
+            )
             path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_now_{i}")
             if path:
                 paths.append(path)
             else:
-                return [], f"xAI image generation failed for {mode}."
+                return [], now_visual_fields, f"xAI image generation failed for {mode}."
         except Exception as exc:
-            return [], f"xAI image generation failed: {exc}"
-    return paths, ""
+            return [], now_visual_fields, f"xAI image generation failed: {exc}"
+    return paths, now_visual_fields, ""
 
 
 def _generate_self_portrait_image(character_prompt: str) -> tuple[str, str]:
@@ -3078,13 +3848,23 @@ def _generate_self_portrait_image(character_prompt: str) -> tuple[str, str]:
     if not xai_key:
         return "", "Missing XAI_API_KEY."
 
-    prompt, err = _self_portrait_prompt(character_prompt, chat_backend, xai_key)
+    prompt, err, prompt_meta = _self_portrait_prompt(character_prompt, chat_backend, xai_key)
     if err:
         return "", err
 
     last_error = ""
     path = None
-    _append_image_prompt_record("/self", prompt, extra={"attempt": 1})
+    _append_image_prompt_record(
+        "/self",
+        prompt,
+        extra={
+            "attempt": 1,
+            "character_desc_and_attire": "",
+            "expression_pose": "",
+            "scene_info": "",
+            **_normalize_grok_meta(prompt_meta),
+        },
+    )
     for i in range(2):
         try:
             path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_self_{i + 1}")
@@ -3143,34 +3923,60 @@ async def cmd_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(history) < 2:
         await update.message.reply_text("No conversation yet. Chat at least 2 turns first, then try /now.")
         return
-    last_2_rounds = history[-2:]
+
+    story_state = _sanitize_story_state(state.get("story_state")) if IS_BOT_STORY_ENABLED else None
+    if story_state:
+        updated_scene = _infer_scene_from_history(history, fallback_scene_id=story_state.get("current_scene") or "")
+        if updated_scene:
+            story_state["current_scene"] = _normalize_story_scene(updated_scene)
+            state["story_state"] = story_state
+            _save_states()
+
+    history_snapshot = list(history)
     character_prompt = (state.get("character_prompt") or DEFAULT_PERSONA or "").strip()
     await update.message.reply_text("Generating 2 images from recent conversation… 生成中，可继续聊天。")
 
     async def _do_now_and_send():
-        paths, err = await asyncio.to_thread(_generate_now_image, character_prompt, last_2_rounds)
+        print(f"[runner] /now requested for chat {chat_id}", flush=True)
+        paths, now_visual_fields, err = await asyncio.to_thread(
+            _generate_now_image,
+            character_prompt,
+            history_snapshot,
+            state.get("story_state"),
+            state.get("last_now_visual_fields"),
+        )
         if err:
             await send_text_chunked(context.bot, chat_id, err)
+            print(f"[runner] /now failed for chat {chat_id}: {err}", flush=True)
             return
+        if isinstance(now_visual_fields, dict):
+            state["last_now_visual_fields"] = _normalize_now_visual_fields(now_visual_fields)
+            _save_states()
         try:
-            files = [open(p, "rb") for p in paths]
-            try:
-                caption = "Now"
-                if len(caption) > TELEGRAM_MAX_CAPTION_LENGTH:
-                    caption = caption[:TELEGRAM_MAX_CAPTION_LENGTH]
-                media = [
-                    InputMediaPhoto(media=files[i], caption=caption if i == 0 else None)
-                    for i in range(len(files))
-                ]
-                await asyncio.wait_for(
-                    context.bot.send_media_group(chat_id=chat_id, media=media),
-                    timeout=TELEGRAM_SEND_TIMEOUT_SEC * len(paths),
-                )
-            finally:
-                for f in files:
-                    f.close()
+            caption = "Now"
+            if len(caption) > TELEGRAM_MAX_CAPTION_LENGTH:
+                caption = caption[:TELEGRAM_MAX_CAPTION_LENGTH]
+            send_timeout = max(120.0, TELEGRAM_SEND_TIMEOUT_SEC) * max(1, len(paths))
+            sent_count = 0
+            for i, image_path in enumerate(paths):
+                with open(image_path, "rb") as f:
+                    await asyncio.wait_for(
+                        context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=f,
+                            caption=caption if i == 0 else None,
+                        ),
+                        timeout=send_timeout,
+                    )
+                sent_count += 1
+            print(f"[runner] /now sent images for chat {chat_id}, count={sent_count}", flush=True)
         except Exception as e:
-            await send_text_chunked(context.bot, chat_id, f"Failed to send images: {e!s}")
+            if "TimeoutError" in str(type(e)) and "Timeout" not in str(e):
+                msg = "Failed to send images: timed out."
+            else:
+                msg = f"Failed to send images: {e!s}"
+            await send_text_chunked(context.bot, chat_id, msg)
+            print(f"[runner] /now send failed for chat {chat_id}: {e}", flush=True)
 
     asyncio.create_task(_do_now_and_send())
 
@@ -3223,21 +4029,42 @@ async def cmd_snap(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def _do_snap_and_send():
         try:
-            gallery_list, story, error_msg, new_snap_count = await asyncio.to_thread(
-                _run_snap_to_completion, entries, character_prompt, xai_key, state.get("last_snap_entry_count")
+            snap_started = time.monotonic()
+            gallery_list, story, error_msg, new_snap_count = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _run_snap_to_completion,
+                    entries,
+                    character_prompt,
+                    xai_key,
+                    state.get("last_snap_entry_count"),
+                ),
+                timeout=SNAP_GENERATION_TIMEOUT_SEC,
             )
+            _log(f"/snap generation finished for chat {chat_id} in {time.monotonic() - snap_started:.2f}s.")
             if error_msg:
                 await send_text_chunked(bot, chat_id, error_msg)
             else:
                 if new_snap_count is not None:
                     state["last_snap_entry_count"] = new_snap_count
                     _save_states()
-                for path, caption in gallery_list:
+                photo_count = len(gallery_list)
+                for photo_index, (path, caption) in enumerate(gallery_list, start=1):
+                    photo_started = time.monotonic()
                     if path and os.path.isfile(path):
                         cap = (caption or "")[:TELEGRAM_MAX_CAPTION_LENGTH]
                         with open(path, "rb") as f:
-                            await bot.send_photo(chat_id, photo=f, caption=cap)
+                            await asyncio.wait_for(
+                                bot.send_photo(chat_id, photo=f, caption=cap),
+                                timeout=TELEGRAM_SEND_TIMEOUT_SEC * max(1, photo_count),
+                            )
+                        _log(
+                            f"/snap sent image {photo_index}/{photo_count} for chat {chat_id} "
+                            f"in {time.monotonic() - photo_started:.2f}s."
+                        )
                 await send_text_chunked(bot, chat_id, story)
+        except asyncio.TimeoutError:
+            _log(f"/snap timed out for chat {chat_id}.")
+            await send_text_chunked(bot, chat_id, "Snapshot failed: Timed out.")
         except Exception as e:
             await send_text_chunked(bot, chat_id, f"Snapshot failed: {e!s}")
 
@@ -3752,6 +4579,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             full_reply = f"{bot3_progress_text}\n\n{full_reply}"
         else:
             full_reply = bot3_progress_text
+
+    if IS_BOT_STORY_ENABLED:
+        story_state = _sanitize_story_state(state.get("story_state"))
+        _update_story_scene_from_text(story_state, user_msg, full_reply)
+        state["story_state"] = story_state
+        tracked_scene = _story_state_scene_title(story_state).strip() or "未知场景"
+        scene_track_prefix = f"【场景跟踪】目前场景-{tracked_scene}"
+        if full_reply:
+            full_reply = f"{scene_track_prefix}\n\n{full_reply}"
+        else:
+            full_reply = scene_track_prefix
 
     state["history"] = history_for_state
     _append_conversation_log(state["character_prompt"], user_msg, full_reply)
