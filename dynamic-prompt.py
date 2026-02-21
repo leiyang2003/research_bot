@@ -108,6 +108,41 @@ def _allow_lan_fallback() -> bool:
     return raw not in {"1", "true", "yes", "on", "enabled"}
 
 
+def _extract_grok_response_metadata(resp: requests.Response, data: dict | None = None) -> dict[str, str]:
+    """Extract best-effort Grok response/session identifiers from payload headers/body."""
+    out: dict[str, str] = {}
+    if isinstance(data, dict):
+        rid = data.get("id")
+        if rid:
+            out["grok_response_id"] = str(rid)
+
+    if not isinstance(resp, requests.Response):
+        return out
+
+    headers = getattr(resp, "headers", None)
+    if headers:
+        if not out.get("grok_response_id"):
+            header_response_id = (
+                headers.get("x-response-id")
+                or headers.get("response-id")
+                or headers.get("x-request-id")
+                or headers.get("request-id")
+            )
+            if header_response_id:
+                out["grok_response_id"] = str(header_response_id).strip()
+
+        session_id = (
+            headers.get("x-session-id")
+            or headers.get("session-id")
+            or headers.get("x-session")
+            or headers.get("grok-session-id")
+        )
+        if session_id:
+            out["grok_session_id"] = str(session_id).strip()
+
+    return out
+
+
 def _chat_with_fallback(
     messages: list[dict],
     chat_backend: str = "lan",
@@ -120,6 +155,30 @@ def _chat_with_fallback(
     """
     Call chat API with optional fallback from grok -> lan.
     Returns (content, "") on success; ("", error_message) on failure.
+    """
+    content, err, _meta = _chat_with_fallback_with_meta(
+        messages,
+        chat_backend,
+        xai_api_key,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        timeout=timeout,
+    )
+    return content, err
+
+
+def _chat_with_fallback_with_meta(
+    messages: list[dict],
+    chat_backend: str = "lan",
+    xai_api_key: str = "",
+    *,
+    max_tokens: int = 2048,
+    temperature: float = 0.5,
+    timeout: int = 60,
+) -> tuple[str, str, dict[str, str]]:
+    """
+    Call chat API with optional fallback from grok -> lan.
+    Returns (content, error, meta) where meta contains Grok response/session identifiers.
     """
     requested_backend = (chat_backend or "lan").strip().lower()
     backends = [requested_backend]
@@ -137,7 +196,7 @@ def _chat_with_fallback(
                 backend_errors["grok"] = last_error
                 if len(backends) > 1 and _allow_lan_fallback():
                     continue
-                return "", last_error
+                return "", last_error, {}
             payload = {
                 "messages": messages,
                 "max_tokens": max_tokens,
@@ -160,7 +219,8 @@ def _chat_with_fallback(
             content = (content or "").strip()
             if not content:
                 raise ValueError("Empty response content")
-            return content, ""
+            meta = _extract_grok_response_metadata(resp, data) if is_grok else {}
+            return content, "", meta
         except requests.RequestException as exc:
             if is_grok:
                 last_error = _extract_api_error_message(
@@ -173,21 +233,21 @@ def _chat_with_fallback(
                 backend_errors["lan"] = last_error
             last_error = f"{backend.upper()} 后端失败：{last_error}"
             if not (is_grok and len(backends) > 1 and _allow_lan_fallback()):
-                return "", last_error
+                return "", last_error, {}
         except Exception as exc:
             last_error = f"{backend.upper()} 后端返回了无效内容：{exc}"
             backend_errors[backend] = last_error
             if not (is_grok and len(backends) > 1 and _allow_lan_fallback()):
-                return "", last_error
+                return "", last_error, {}
 
     if requested_backend == "grok" and len(backends) > 1 and _allow_lan_fallback() and last_error:
         detail = "；".join(
             f"{backend.upper()} 后端：{msg}" for backend, msg in backend_errors.items()
         )
         if detail:
-            return "", f"已尝试 Grok/LAN 均失败：{detail}"
-        return "", f"已尝试 Grok/LAN 均失败：{last_error}"
-    return "", last_error
+            return "", f"已尝试 Grok/LAN 均失败：{detail}", {}
+        return "", f"已尝试 Grok/LAN 均失败：{last_error}", {}
+    return "", last_error, {}
 
 
 # --- UI: display name for chat header (set DISPLAY_MODEL_NAME in env to override) ---

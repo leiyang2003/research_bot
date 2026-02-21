@@ -878,7 +878,45 @@ def run_memory_extract_and_append(
         # #endregion
 
 
-def _append_conversation_log(character_prompt: str, user_msg: str, assistant_reply: str) -> None:
+def _extract_grok_response_metadata(resp: requests.Response, chunk: dict | None = None) -> dict[str, str]:
+    """Best-effort extraction of response/session IDs from Grok payload/headers."""
+    meta: dict[str, str] = {}
+    if isinstance(chunk, dict):
+        if not meta.get("grok_response_id"):
+            rid = chunk.get("id")
+            if rid:
+                meta["grok_response_id"] = str(rid).strip()
+        sid = chunk.get("session_id") or chunk.get("id_session")
+        if sid:
+            meta["grok_session_id"] = str(sid).strip()
+        delta = chunk.get("choices", [{}])[0].get("delta", {})
+        if not meta.get("grok_session_id") and isinstance(delta, dict):
+            sid = delta.get("session_id")
+            if sid:
+                meta["grok_session_id"] = str(sid).strip()
+    headers = getattr(resp, "headers", None)
+    if isinstance(headers, dict):
+        if not meta.get("grok_response_id"):
+            rid = (
+                headers.get("x-response-id")
+                or headers.get("response-id")
+                or headers.get("x-request-id")
+                or headers.get("request-id")
+            )
+            if rid:
+                meta["grok_response_id"] = str(rid).strip()
+        sid = (
+            headers.get("x-session-id")
+            or headers.get("session-id")
+            or headers.get("x-session")
+            or headers.get("grok-session-id")
+        )
+        if sid:
+            meta["grok_session_id"] = str(sid).strip()
+    return meta
+
+
+def _append_conversation_log(character_prompt: str, user_msg: str, assistant_reply: str, extra_meta: dict[str, str] | None = None) -> None:
     """Append one turn to conversations.jsonl. Creates chat_logs dir if needed."""
     if not (user_msg or assistant_reply):
         return
@@ -894,6 +932,13 @@ def _append_conversation_log(character_prompt: str, user_msg: str, assistant_rep
             "user": user_msg.strip(),
             "assistant": (assistant_reply or "").strip(),
         }
+        if isinstance(extra_meta, dict):
+            rid = (extra_meta.get("grok_response_id") or "").strip() if isinstance(extra_meta.get("grok_response_id"), str) else ""
+            sid = (extra_meta.get("grok_session_id") or "").strip() if isinstance(extra_meta.get("grok_session_id"), str) else ""
+            if rid:
+                record["grok_response_id"] = rid
+            if sid:
+                record["grok_session_id"] = sid
         with open(CONVERSATIONS_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
@@ -1591,6 +1636,7 @@ def stream_chat(
             timeout=60,
         )
         resp.raise_for_status()
+        grok_meta = _extract_grok_response_metadata(resp) if (chat_backend or "").strip().lower() == "grok" else {}
     except requests.RequestException as e:
         is_grok = (chat_backend or "").strip().lower() == "grok"
         error_msg = _extract_api_error_message(e, "Grok 请求失败，详见 .cursor/debug.log 中 hypothesisId=grok_err。") if is_grok else "Could not reach MLX server. Is it running on port 8000?"
@@ -1644,6 +1690,13 @@ def stream_chat(
             break
         try:
             chunk = json.loads(payload_line)
+            if (chat_backend or "").strip().lower() == "grok":
+                chunk_meta = _extract_grok_response_metadata(resp, chunk)
+                if chunk_meta:
+                    if chunk_meta.get("grok_response_id"):
+                        grok_meta["grok_response_id"] = chunk_meta["grok_response_id"]
+                    if chunk_meta.get("grok_session_id"):
+                        grok_meta["grok_session_id"] = chunk_meta["grok_session_id"]
             delta = chunk.get("choices", [{}])[0].get("delta", {})
             part = delta.get("content") or ""
             full += part
@@ -1711,7 +1764,12 @@ def stream_chat(
                 full = full + "\n\n[Skill output]\n" + result
 
     if full.strip():
-        _append_conversation_log(character_prompt or "", message.strip(), full)
+        _append_conversation_log(
+            character_prompt or "",
+            message.strip(),
+            full,
+            extra_meta=(grok_meta if (chat_backend or "").strip().lower() == "grok" else None),
+        )
         new_tuples = tuples + [[message.strip(), full]]
         wants = _user_wants_remember(message.strip())
         should = _should_flush_memory_for_history(new_tuples)
