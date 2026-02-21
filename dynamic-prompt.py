@@ -1286,9 +1286,11 @@ def run_snap(
     entries: list[dict] | None = None,
     log_path: Path | None = None,
     last_snap_entry_count: int | None = None,
+    prompt_logger: callable = None,
 ):
     """
     Generator: entries + character_prompt -> story -> N illustration prompts -> N× xAI Imagine (N=SNAP_NUM_IMAGES).
+    Optional `prompt_logger` callable can be passed as prompt_logger(trigger, prompt, extra).
     Yields (gallery_list, status_message, gallery_list, story) after each image so the UI updates one-by-one.
     Pass entries (list of {user, assistant} dicts) or log_path; when using log_path, state is persisted in SNAP_STATE_FILE.
     last_snap_entry_count: when provided (e.g. by Telegram), used for since_snap mode; caller must persist after success.
@@ -1378,6 +1380,11 @@ def run_snap(
         suffix = f"_{i + 1}"
         path = None
         # First attempt
+        if callable(prompt_logger):
+            try:
+                prompt_logger("/snap", full_prompt, {"image_index": i + 1, "attempt": 1})
+            except Exception:
+                pass
         try:
             path = _call_xai_imagine(full_prompt, api_key, filename_suffix=suffix)
         except requests.RequestException:
@@ -1386,6 +1393,11 @@ def run_snap(
             pass
         # Retry once on failure (same prompt)
         if not path:
+            if callable(prompt_logger):
+                try:
+                    prompt_logger("/snap", full_prompt, {"image_index": i + 1, "attempt": 2})
+                except Exception:
+                    pass
             try:
                 path = _call_xai_imagine(full_prompt, api_key, filename_suffix=suffix)
             except requests.RequestException:
@@ -1397,12 +1409,22 @@ def run_snap(
             rewritten = _rewrite_image_prompt_for_safety(full_prompt, chat_backend, xai_api_key)
             if rewritten:
                 retry_prompt = (rewritten.strip() + " " + SNAP_IMAGE_STYLE).strip()
+                if callable(prompt_logger):
+                    try:
+                        prompt_logger("/snap", retry_prompt, {"image_index": i + 1, "attempt": 3})
+                    except Exception:
+                        pass
                 try:
                     path = _call_xai_imagine(retry_prompt, api_key, filename_suffix=suffix)
                 except Exception:
                     pass
                 # Retry once more if safety-rewrite attempt failed
                 if not path:
+                    if callable(prompt_logger):
+                        try:
+                            prompt_logger("/snap", retry_prompt, {"image_index": i + 1, "attempt": 4})
+                        except Exception:
+                            pass
                     try:
                         path = _call_xai_imagine(retry_prompt, api_key, filename_suffix=suffix)
                     except Exception:

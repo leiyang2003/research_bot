@@ -2323,14 +2323,56 @@ def _history_to_entries(history: list) -> list[dict]:
     return [{"user": u, "assistant": a} for u, a in history]
 
 
+def _imagegen_log_file() -> Path:
+    """Return per-bot path for image-generation prompt logs."""
+    if _bot_id:
+        return _script_dir / "personas" / _bot_id / "ImageGen.json"
+    return _script_dir / "personas" / "ImageGen.json"
+
+
+def _append_image_prompt_record(trigger: str, prompt: str, extra: dict[str, Any] | None = None) -> None:
+    """Append one image-generation prompt record to personas/<bot>/ImageGen.json."""
+    path = _imagegen_log_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return
+
+    records: list[dict[str, Any]] = []
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8") or "[]")
+            if isinstance(loaded, list):
+                records = loaded
+        except Exception:
+            records = []
+
+    record: dict[str, Any] = {
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "trigger": trigger,
+        "prompt": (prompt or "").strip(),
+    }
+    if extra:
+        record.update({k: v for k, v in extra.items() if isinstance(k, str)})
+    records.append(record)
+
+    try:
+        path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _run_snap_to_completion(entries: list, character_prompt: str, xai_key: str, last_snap_entry_count: int | None = None):
     """Sync: consume run_snap, return (gallery_list, story, error_msg, new_snap_count). error_msg is None on success; new_snap_count is len(entries) on success for caller to persist."""
     last_status = ""
     snap_backend = (os.environ.get("SNAP_CHAT_BACKEND", "grok") or "grok").strip().lower()
     if snap_backend not in {"grok", "lan"}:
         snap_backend = "grok"
+    def _log_snap_prompt(trigger: str, prompt: str, extra: dict[str, Any] | None = None) -> None:
+        _append_image_prompt_record(trigger, prompt, extra)
     for gallery_list, status_msg, _, story in run_snap(
-        [], character_prompt, snap_backend, xai_key, entries=entries, last_snap_entry_count=last_snap_entry_count
+        [], character_prompt, snap_backend, xai_key, entries=entries, last_snap_entry_count=last_snap_entry_count,
+        prompt_logger=_log_snap_prompt
     ):
         last_status = status_msg or last_status
         if story and len(gallery_list) >= _dp.SNAP_NUM_IMAGES:
@@ -3014,6 +3056,7 @@ def _generate_now_image(character_prompt: str, last_2_rounds: list[tuple[str, st
         if err:
             return [], f"{mode} prompt failed: {err}"
         try:
+            _append_image_prompt_record("/now", prompt, extra={"mode": mode, "image_index": i})
             path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_now_{i}")
             if path:
                 paths.append(path)
@@ -3041,6 +3084,7 @@ def _generate_self_portrait_image(character_prompt: str) -> tuple[str, str]:
 
     last_error = ""
     path = None
+    _append_image_prompt_record("/self", prompt, extra={"attempt": 1})
     for i in range(2):
         try:
             path = _dp._call_xai_imagine(prompt, xai_key, filename_suffix=f"_self_{i + 1}")
