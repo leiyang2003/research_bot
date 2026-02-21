@@ -48,11 +48,11 @@ else:
     _bot_id = None
 
 # Load character persona from TELEGRAM_PERSONA_FILE (path relative to script dir),
-# with hard preference for bot_1 persona file on disk regardless of environment file name.
+# with hard preference for bot_1/bot_3 persona files on disk regardless of env path.
 _persona_filename = os.environ.get("TELEGRAM_PERSONA_FILE", "").strip()
 _persona_path = None
-if _bot_id == "bot_1":
-    forced_persona = (_script_dir / "personas" / "bot_1" / "persona.txt").resolve()
+if _bot_id in {"bot_1", "bot_3"}:
+    forced_persona = (_script_dir / "personas" / _bot_id / "persona.txt").resolve()
     if forced_persona.exists():
         _persona_path = forced_persona
 
@@ -563,6 +563,12 @@ _SCENE_KEYWORDS: dict[str, list[str]] = {
         "家里",
         "家中",
         "住所",
+        "Roppongi Hills公寓",
+        "Roppongi Hills 公寓",
+        "Roppongi",
+        "RoppongiHills",
+        "六本木",
+        "六本木公寓",
     ],
     "cafe": [
         "咖啡馆",
@@ -648,7 +654,7 @@ def _normalize_scene_text_to_id(text: str) -> str:
             return sid
 
     # Remove explicit prefixes that may appear from parser.
-    cleaned = re.sub(r"^\s*[【\[]?目前场景(?:：|:)?\s*", "", raw)
+            cleaned = re.sub(r"^\s*[【\[]?(?:目前场景|当前场景)(?:：|:)?\s*", "", raw)
     cleaned = re.sub(r"^\s*新场景(?:：|:)?\s*", "", cleaned)
     cleaned = cleaned.replace("】", "").replace("】", "").strip("。；;:： ")
 
@@ -722,7 +728,11 @@ def _extract_initial_scene() -> str:
     initial_section = _extract_section_block(DEFAULT_PERSONA, "初始场景")
     if not initial_section:
         return ""
-    scene_id = _extract_scene_id_from_text(initial_section)
+    cleaned_initial = re.sub(r"[（(][^）)]*[）)]", "", initial_section).strip()
+    scene_id = _extract_scene_id_from_text(cleaned_initial)
+    if scene_id:
+        return scene_id
+    scene_id = _normalize_scene_text_to_id(cleaned_initial)
     if scene_id:
         return scene_id
     return ""
@@ -864,7 +874,7 @@ def _bot3_progress_header(actions: list[dict], state_before: dict, state_after: 
         before_scene = "未知场景"
     if not after_scene:
         after_scene = before_scene
-    return f"【剧情推进】目前场景-{before_scene}；新场景-{after_scene}"
+    return f"【剧情推进】当前场景-{before_scene}；新场景-{after_scene}"
 
 # --- Configuration HTML (mask secrets: show only set/not set or last 4 chars) ---
 _SECRET_KEYS = frozenset({"TELEGRAM_BOT_TOKEN", "XAI_API_KEY", "OPENAI_API_KEY", "GROK_API_KEY", "DASHSCOPE_API_KEY"})
@@ -4600,7 +4610,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot3_action_notes: list[str] = []
     bot3_progress_text: str | None = None
 
-    if IS_BOT_STORY_ENABLED and _STORY_PROACTIVE_ENABLED:
+    if IS_BOT_STORY_ENABLED and _STORY_PROACTIVE_ENABLED and not IS_BOT3:
         story_state = _sanitize_story_state(state.get("story_state"))
         story_state_before = dict(story_state)
         story_state["turn_count"] = int(story_state.get("turn_count", 0)) + 1
@@ -4656,7 +4666,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _update_story_scene_from_text(story_state, user_msg, full_reply)
         state["story_state"] = story_state
         tracked_scene = _story_state_scene_title(story_state).strip() or "未知场景"
-        scene_track_prefix = f"【场景跟踪】目前场景-{tracked_scene}"
+        scene_track_prefix = f"【场景跟踪】当前场景-{tracked_scene}"
         if full_reply:
             full_reply = f"{scene_track_prefix}\n\n{full_reply}"
         else:
