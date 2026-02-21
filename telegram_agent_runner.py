@@ -792,6 +792,23 @@ def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_re
     story_state["recent_events"] = story_state["recent_events"][-8:]
 
 
+def _remove_scene_track_lines(text: str) -> str:
+    """Remove duplicated scene tracking lines that LLM may include in replies."""
+    if not isinstance(text, str):
+        return ""
+    cleaned_lines = []
+    for line in text.splitlines():
+        line = re.sub(
+            r"^\s*【场景跟踪】(?:当前场景|目前场景)-[^\n\r]*",
+            "",
+            line,
+            count=1,
+        ).strip()
+        if line:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines).strip()
+
+
 def _normalize_story_scene(scene_id: object) -> str:
     scene = (scene_id or "").strip() if isinstance(scene_id, str) else _default_story_fallback_scene()
     return scene if scene in BOT3_SCENES else _default_story_fallback_scene()
@@ -4665,6 +4682,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         story_state = _sanitize_story_state(state.get("story_state"))
         _update_story_scene_from_text(story_state, user_msg, full_reply)
         state["story_state"] = story_state
+        full_reply = _remove_scene_track_lines(full_reply)
         tracked_scene = _story_state_scene_title(story_state).strip() or "未知场景"
         scene_track_prefix = f"【场景跟踪】当前场景-{tracked_scene}"
         if full_reply:
