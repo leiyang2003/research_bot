@@ -4650,6 +4650,19 @@ def main():
             print(f"[runner] Telegram network error ({exc}). Retry {attempts}/{max_retries or 'inf'} in {wait_sec}s...", flush=True)
             time.sleep(wait_sec)
             continue
+        except Exception as exc:
+            attempts += 1
+            if max_retries and attempts >= max_retries:
+                print(f"[runner] Exiting after {attempts} Telegram polling failures: {exc}", flush=True)
+                raise
+
+            wait_sec = min(max_delay, retry_delay * (2 ** (attempts - 1)))
+            print(
+                f"[runner] Telegram polling crashed ({type(exc).__name__}: {exc}). "
+                f"Retry {attempts}/{max_retries or 'inf'} in {wait_sec}s...",
+            )
+            time.sleep(wait_sec)
+            continue
 
 
 if __name__ == "__main__":
