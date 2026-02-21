@@ -3653,9 +3653,9 @@ def _infer_two_person_from_last_two_rounds(
         toggle = "1"
     else:
         toggle = "0"
-    details = _as_text(payload.get("details", ""))
-    raw_user_gender = _as_text(payload.get("user_gender", "")).strip().lower()
-    raw_character_gender = _as_text(payload.get("character_gender", "")).strip().lower()
+    details = _as_str(payload.get("details", ""))
+    raw_user_gender = _as_str(payload.get("user_gender", "")).strip().lower()
+    raw_character_gender = _as_str(payload.get("character_gender", "")).strip().lower()
 
     if raw_user_gender in {"male", "female", "man", "woman", "boy", "girl"}:
         user_gender = "male" if raw_user_gender in {"male", "man", "boy"} else "female"
