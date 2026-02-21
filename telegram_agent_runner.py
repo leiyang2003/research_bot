@@ -7,6 +7,7 @@ Optional: TELEGRAM_PERSONA_FILE, CHATBOT_WORKSPACE, SKILL_EXEC_ENABLED, MEMORY_S
 import asyncio
 import html as html_module
 import json
+import atexit
 import os
 import random
 import tempfile
@@ -2730,6 +2731,76 @@ def _append_image_prompt_record(trigger: str, prompt: str, extra: dict[str, Any]
         pass
 
 
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+    return True
+
+
+def _acquire_runner_lock(bot_id: str | None, token: str) -> Path | None:
+    """Acquire per-bot runner lock to avoid duplicate getUpdates consumers."""
+    if not isinstance(CHAT_LOG_DIR, Path):
+        return None
+    CHAT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    lock_name = f".{(bot_id or 'unknown').strip()}.runner.lock"
+    lock_path = CHAT_LOG_DIR / lock_name
+    pid = os.getpid()
+    token = (token or "").strip()
+    lock_payload = {
+        "pid": pid,
+        "bot_id": bot_id or "",
+        "token_suffix": token[-6:] if len(token) > 6 else token,
+        "started_at": time.time(),
+    }
+
+    try:
+        if lock_path.exists():
+            raw = lock_path.read_text(encoding="utf-8").strip()
+            old = json.loads(raw) if raw else {}
+            if isinstance(old, dict):
+                old_pid = old.get("pid")
+                old_bot = (old.get("bot_id") or "").strip()
+                if isinstance(old_pid, int) and _is_pid_alive(old_pid) and old_bot == lock_payload["bot_id"]:
+                    raise SystemExit(
+                        f"[runner] Another instance ({old_pid}) is already running for {old_bot}; "
+                        "abort to avoid Telegram getUpdates conflict."
+                    )
+    except json.JSONDecodeError:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    try:
+        lock_path.write_text(json.dumps(lock_payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        return None
+
+    def _release_runner_lock() -> None:
+        try:
+            if lock_path.exists():
+                raw = lock_path.read_text(encoding="utf-8").strip()
+                old = json.loads(raw) if raw else {}
+                if isinstance(old, dict) and int(old.get("pid", -1)) == pid:
+                    lock_path.unlink(missing_ok=True)
+        except Exception:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    atexit.register(_release_runner_lock)
+    return lock_path
+
+
 def _as_str(value: object) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -4602,6 +4673,8 @@ def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit("Set TELEGRAM_BOT_TOKEN in .env")
+
+    _acquire_runner_lock(_bot_id, token)
 
     t = threading.Thread(target=_run_config_browser, daemon=True)
     t.start()
