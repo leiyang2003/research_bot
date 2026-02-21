@@ -752,11 +752,16 @@ def _default_story_state() -> dict:
 
 
 def _get_default_story_scene() -> str:
-    fallback = "main_hall" if _bot_id == "bot_1" else "street"
+    if _bot_id == "bot_3":
+        fallback = "home"
+    else:
+        fallback = "main_hall" if _bot_id == "bot_1" else "street"
     return _normalize_story_scene(_PERSONA_INITIAL_SCENE or fallback)
 
 
 def _default_story_fallback_scene() -> str:
+    if _bot_id == "bot_3":
+        return "home"
     return "main_hall" if _bot_id == "bot_1" else "street"
 
 
@@ -3576,6 +3581,94 @@ def _extract_now_visual_notes_from_llm(
     return notes, "", _normalize_grok_meta(meta)
 
 
+def _infer_two_person_from_last_two_rounds(
+    rounds: list[tuple[str, str]] | None = None,
+    chat_backend: str = "grok",
+    xai_key: str = "",
+) -> tuple[str, str, str, str, str]:
+    """Infer whether last two rounds contain explicit interactions, extract behavior details, and infer genders."""
+    pairs = list(rounds or [])
+    if len(pairs) < 2:
+        return "0", "", "male", "female", ""
+    filtered: list[tuple[str, str]] = []
+    for user_msg, assistant_msg in pairs[-2:]:
+        user_msg = (user_msg or "").strip()
+        assistant_msg = (assistant_msg or "").strip()
+        if not user_msg and not assistant_msg:
+            continue
+        filtered.append((user_msg, assistant_msg))
+    if len(filtered) < 2:
+        return "0", "", "male", "female", ""
+
+    blocks: list[str] = []
+    for idx, (user_msg, assistant_msg) in enumerate(filtered, 1):
+        blocks.append(f"Round {idx}:")
+        if user_msg:
+            blocks.append(f"User: {user_msg}")
+        if assistant_msg:
+            blocks.append(f"Assistant: {assistant_msg}")
+        blocks.append("")
+    dialogue = "\n".join(blocks).strip()
+    if not dialogue:
+        return "0", "", "male", "female", ""
+
+    system = (
+        "你是交互关系抽取器。\n"
+        "仅输出严格 JSON：{\"two_person\":\"1/0\",\"user_gender\":\"male/female\",\"character_gender\":\"male/female\",\"details\":\"...\"}。\n"
+        "默认假设：two_person=0 但角色关系仍为一男一女（用户=male，角色=female）。\n"
+        "two_person=1 表示上面2轮对话中出现了明确的两人互动（用户与角色/男性与女性之间可见动作、触碰、表情互动或对话行为）。\n"
+        "two_person=0 表示未出现明确两人互动。\n"
+        "details 仅在 two_person=1 时填，提炼这2轮中双方（用户与角色）之间的行为细节，不要出现解释性文字。"
+    )
+    user = f"请只判断上面2轮对话：\n\n{dialogue}"
+
+    out, err, _meta = _dp._chat_with_fallback_with_meta(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        chat_backend,
+        xai_key,
+        max_tokens=220,
+        temperature=0.2,
+        timeout=45,
+        grok_retries=2,
+        allow_fallback=False,
+    )
+    if err:
+        return "0", "", "male", "female", ""
+    text = (out or "").strip()
+    if not text:
+        return "0", "", "male", "female", ""
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return "0", "", "male", "female", ""
+    payload: dict[str, Any] = {}
+    try:
+        parsed = json.loads(text[start : end + 1])
+        if isinstance(parsed, dict):
+            payload = parsed
+    except Exception:
+        return "0", "", "male", "female", ""
+    raw_toggle = payload.get("two_person", "0")
+    if str(raw_toggle).strip() in {"1", "true", "True", "TRUE", "yes", "on", "male_female"}:
+        toggle = "1"
+    else:
+        toggle = "0"
+    details = _as_text(payload.get("details", ""))
+    raw_user_gender = _as_text(payload.get("user_gender", "")).strip().lower()
+    raw_character_gender = _as_text(payload.get("character_gender", "")).strip().lower()
+
+    if raw_user_gender in {"male", "female", "man", "woman", "boy", "girl"}:
+        user_gender = "male" if raw_user_gender in {"male", "man", "boy"} else "female"
+    else:
+        user_gender = "male"
+    if raw_character_gender in {"male", "female", "man", "woman", "boy", "girl"}:
+        character_gender = "male" if raw_character_gender in {"male", "man", "boy"} else "female"
+    else:
+        character_gender = "female"
+
+    return toggle, details, user_gender, character_gender, ""
+
+
 def _build_now_prompt(
     character_prompt: str,
     identity_background: str,
@@ -3583,6 +3676,10 @@ def _build_now_prompt(
     mode: str = "Regular",
     character_desc_and_attire: str = "",
     expression_pose: str = "",
+    two_person_toggle: str = "0",
+    two_person_details: str = "",
+    user_gender: str = "male",
+    character_gender: str = "female",
     chat_backend: str = "grok",
     xai_key: str = "",
 ) -> tuple[str, str, dict[str, str]]:
@@ -3630,6 +3727,9 @@ def _build_now_prompt(
         "- Allowed differences: expression micro-details, emotion, gesture, pose dynamics, camera framing, and explicitness level.\n"
         "- Allowed exposure differences must only come from pose/angles, not from changing the base outfit.\n"
         "- No major redesigns of neckline, silhouette, waistline, sleeve/leg length, or dress/bust/top style across modes.\n\n"
+        f"- two_person_toggle: {two_person_toggle}.\n"
+        f"- Interaction gender baseline: user={user_gender or 'male'}, character={character_gender or 'female'} (default: user=male, character=female).\n"
+        f"{('Two-person interaction details (male and female actions/details from last 2 rounds): ' + two_person_details) if two_person_toggle == '1' and two_person_details else 'No explicit two-person interaction details from last 2 rounds.'}\n\n"
         "Extracted visual notes:\n"
         f"{visual_notes}\n\n"
         f"Extracted expression/pose baseline (for Stable outfit mode): {fixed_expression_anchor}\n\n"
@@ -3871,6 +3971,23 @@ def _generate_now_image(
 
     identity_background = _extract_identity_background(character_prompt)
     fallback_scene = _story_state_scene_title(story_state)
+    (
+        two_person_toggle,
+        two_person_details,
+        inferred_user_gender,
+        inferred_character_gender,
+        interaction_err,
+    ) = _infer_two_person_from_last_two_rounds(
+        history[-2:] if history else [],
+        chat_backend,
+        xai_key,
+    )
+    if interaction_err:
+        two_person_toggle = "0"
+        two_person_details = ""
+        inferred_user_gender = "male"
+        inferred_character_gender = "female"
+
     visual_notes, err, visual_meta = _extract_now_visual_notes_from_llm(
         character_prompt,
         identity_background,
@@ -3915,6 +4032,10 @@ def _generate_now_image(
             visual_notes=now_notes,
             character_desc_and_attire=now_visual_fields.get("character_desc_and_attire", ""),
             expression_pose=now_visual_fields.get("expression_pose", ""),
+            two_person_toggle=two_person_toggle,
+            two_person_details=two_person_details if two_person_toggle == "1" else "",
+            user_gender=(inferred_user_gender or "male"),
+            character_gender=(inferred_character_gender or "female"),
         )
         if err:
             return [], now_visual_fields, f"{mode} prompt failed: {err}"
