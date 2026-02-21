@@ -3565,6 +3565,8 @@ def _extract_now_visual_notes_from_llm(
         max_tokens=360,
         temperature=0.2,
         timeout=60,
+        grok_retries=2,
+        allow_fallback=False,
     )
     if err:
         return "", f"Failed to extract /now scene notes: {err}", {}
@@ -3642,6 +3644,8 @@ def _build_now_prompt(
         max_tokens=360,
         temperature=0.3,
         timeout=60,
+        grok_retries=2,
+        allow_fallback=False,
     )
     if err:
         return "", f"Prompt generation failed: {err}", {}
@@ -3698,6 +3702,8 @@ def _self_portrait_prompt(character_prompt: str, chat_backend: str = "grok", xai
             max_tokens=320,
             temperature=0.3,
             timeout=60,
+            grok_retries=2,
+            allow_fallback=False,
         )
         if err:
             return "", f"Prompt generation failed: {err}", {}

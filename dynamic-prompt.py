@@ -175,14 +175,17 @@ def _chat_with_fallback_with_meta(
     max_tokens: int = 2048,
     temperature: float = 0.5,
     timeout: int = 60,
+    grok_retries: int = 1,
+    allow_fallback: bool | None = None,
 ) -> tuple[str, str, dict[str, str]]:
     """
     Call chat API with optional fallback from grok -> lan.
     Returns (content, error, meta) where meta contains Grok response/session identifiers.
     """
     requested_backend = (chat_backend or "lan").strip().lower()
+    use_fallback = _allow_lan_fallback() if allow_fallback is None else bool(allow_fallback)
     backends = [requested_backend]
-    if requested_backend == "grok" and _allow_lan_fallback():
+    if requested_backend == "grok" and use_fallback:
         backends.append("lan")
 
     last_error = "Chat backend unavailable."
@@ -190,11 +193,14 @@ def _chat_with_fallback_with_meta(
     for backend in backends:
         url, headers = _get_chat_config(backend, xai_api_key)
         is_grok = backend == "grok"
+        attempts = grok_retries if is_grok else 1
+        if attempts < 1:
+            attempts = 1
         if is_grok:
             if not (headers.get("Authorization") or "").replace("Bearer ", "").strip():
                 last_error = "Grok AI 需要设置 XAI_API_KEY（.env 或环境变量）。"
                 backend_errors["grok"] = last_error
-                if len(backends) > 1 and _allow_lan_fallback():
+                if len(backends) > 1 and use_fallback:
                     continue
                 return "", last_error, {}
             payload = {
@@ -211,33 +217,40 @@ def _chat_with_fallback_with_meta(
                 "temperature": temperature,
                 "stream": False,
             }
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
-            content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-            content = (content or "").strip()
-            if not content:
-                raise ValueError("Empty response content")
-            meta = _extract_grok_response_metadata(resp, data) if is_grok else {}
-            return content, "", meta
-        except requests.RequestException as exc:
-            if is_grok:
-                last_error = _extract_api_error_message(
-                    exc,
-                    "Grok 请求失败，详见 .cursor/debug.log 中 hypothesisId=grok_err。",
-                )
-                backend_errors["grok"] = last_error
-            else:
-                last_error = "Could not reach MLX server. Is it running on port 8000?"
-                backend_errors["lan"] = last_error
-            last_error = f"{backend.upper()} 后端失败：{last_error}"
-            if not (is_grok and len(backends) > 1 and _allow_lan_fallback()):
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+                content = (content or "").strip()
+                if not content:
+                    raise ValueError("Empty response content")
+                meta = _extract_grok_response_metadata(resp, data) if is_grok else {}
+                return content, "", meta
+            except requests.RequestException as exc:
+                if is_grok:
+                    last_error = _extract_api_error_message(
+                        exc,
+                        "Grok 请求失败，详见 .cursor/debug.log 中 hypothesisId=grok_err。",
+                    )
+                    backend_errors["grok"] = last_error
+                else:
+                    last_error = "Could not reach MLX server. Is it running on port 8000?"
+                    backend_errors["lan"] = last_error
+                if attempt < attempts:
+                    continue
+                last_error = f"{backend.upper()} 后端失败：{last_error}"
+                if is_grok and len(backends) > 1 and use_fallback:
+                    break
                 return "", last_error, {}
-        except Exception as exc:
-            last_error = f"{backend.upper()} 后端返回了无效内容：{exc}"
-            backend_errors[backend] = last_error
-            if not (is_grok and len(backends) > 1 and _allow_lan_fallback()):
+            except Exception as exc:
+                last_error = f"{backend.upper()} 后端返回了无效内容：{exc}"
+                backend_errors[backend] = last_error
+                if attempt < attempts:
+                    continue
+                if is_grok and len(backends) > 1 and use_fallback:
+                    break
                 return "", last_error, {}
 
     if requested_backend == "grok" and len(backends) > 1 and _allow_lan_fallback() and last_error:
@@ -630,14 +643,18 @@ def _summarize_to_image_prompt(entries: list[dict], character_prompt: str = "", 
     user_content = "对话记录：\n\n" + dialogue + "\n\n把现在的场景做一个生图Prompt"
     messages = [{"role": "system", "content": SNAP_SCENE_SYSTEM}, {"role": "user", "content": user_content}]
     try:
-        content, _ = _chat_with_fallback(
+        content, err, _meta = _chat_with_fallback_with_meta(
             messages,
             chat_backend,
             xai_api_key,
             max_tokens=512,
             temperature=0.3,
             timeout=60,
+            grok_retries=2,
+            allow_fallback=False,
         )
+        if err:
+            return ""
         return content or ""
     except Exception:
         return ""
@@ -696,7 +713,7 @@ def _dialog_and_prompt_to_story(
         user_content += f"最近{SNAP_STORY_FOCUS_TURNS}轮对话（请主要依据此写故事，避免与前文重复）：\n\n" + focus_dialogue + "\n\n请根据以上人设和对话，写出一段完整故事（500-1000 字）。"
         system = SNAP_STORY_SYSTEM
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user_content}]
-    return _chat_with_fallback(
+    content, err, _meta = _chat_with_fallback_with_meta(
         messages,
         chat_backend,
         xai_api_key,
@@ -704,6 +721,9 @@ def _dialog_and_prompt_to_story(
         temperature=0.5,
         timeout=90,
     )
+    if err:
+        return "", err
+    return content, ""
 
 
 def _load_snap_state(state_path: Path | None = None) -> int | None:
@@ -889,13 +909,15 @@ def _story_to_three_image_prompts(
         user = ("Story:\n\n" + (story or "").strip()) + nationality_context
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     try:
-        text, err = _chat_with_fallback(
+        text, err, _meta = _chat_with_fallback_with_meta(
             messages,
             chat_backend,
             xai_api_key,
             max_tokens=1024,
             temperature=0.3,
             timeout=60,
+            grok_retries=2,
+            allow_fallback=False,
         )
         if err:
             return [], saved_character_design if has_saved else "", err
