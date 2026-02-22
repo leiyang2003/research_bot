@@ -3714,6 +3714,17 @@ def _build_now_prompt(
         "- Do not add extra explanation. Return only one line prompt.\n"
         f"{_get_nsfw_system_hint()}"
     )
+    two_person_male_constraint = ""
+    if two_person_toggle == "1":
+        male_is_user = (user_gender or "male").strip().lower() == "male"
+        male_entity = "user" if male_is_user else "character"
+        two_person_male_constraint = (
+            "\n"
+            f"- Two-person constraint when two_person_toggle=1: the {male_entity} "
+            "must be an Asian male, aged 30-40, and should not be shown full face.\n"
+            "- Keep the male face obscured (no face closeups or full facial identity shown).\n"
+        )
+
     user = (
         f"Mode: {mode}.\n"
         f"{mode_desc}\n\n"
@@ -3729,7 +3740,8 @@ def _build_now_prompt(
         "- No major redesigns of neckline, silhouette, waistline, sleeve/leg length, or dress/bust/top style across modes.\n\n"
         f"- two_person_toggle: {two_person_toggle}.\n"
         f"- Interaction gender baseline: user={user_gender or 'male'}, character={character_gender or 'female'} (default: user=male, character=female).\n"
-        f"{('Two-person interaction details (male and female actions/details from last 2 rounds): ' + two_person_details) if two_person_toggle == '1' and two_person_details else 'No explicit two-person interaction details from last 2 rounds.'}\n\n"
+        f"{('Two-person interaction details (male and female actions/details from last 2 rounds): ' + two_person_details) if two_person_toggle == '1' and two_person_details else 'No explicit two-person interaction details from last 2 rounds.'}\n"
+        f"{two_person_male_constraint}\n"
         "Extracted visual notes:\n"
         f"{visual_notes}\n\n"
         f"Extracted expression/pose baseline (for Stable outfit mode): {fixed_expression_anchor}\n\n"
