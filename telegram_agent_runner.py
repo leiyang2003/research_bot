@@ -134,12 +134,24 @@ _STORY_PROGRESS_HEADER_ENABLED = (
 _STORY_LLM_SCENE_RECONCILE = (
     os.environ.get("STORY_LLM_SCENE_RECONCILE", "0").strip().lower() in ("1", "true", "yes", "on")
 )
+_FORCE_TWO_PERSON_ZERO = os.environ.get("FORCE_TWO_PERSON_ZERO", "0").strip().lower() in ("1", "true", "yes", "on")
 REPORT_EXPORT_MASTER_ENABLED = os.environ.get("REPORT_EXPORT_GIT_ENABLED", None)
 _bot4_state_locks: dict[int, asyncio.Lock] = {}
 
 
 def _is_truthy_env(value: str | None) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def force_two_person_zero(enabled: bool = True) -> None:
+    """Force two-person detection to always return 0 for now-image generation."""
+    global _FORCE_TWO_PERSON_ZERO
+    _FORCE_TWO_PERSON_ZERO = bool(enabled)
+
+
+def is_two_person_zero_forced() -> bool:
+    """Return whether two-person detection is currently forced off."""
+    return bool(_FORCE_TWO_PERSON_ZERO)
 
 
 def _report_export_enabled() -> bool:
@@ -455,8 +467,14 @@ BOT3_SCENES_FALLBACK = {
     "home": {
         "title": "家里",
         "summary": "客厅灯是暖色的，沙发和餐桌都很整洁，适合慢下来聊天。",
-        "exits": ["street"],
+        "exits": ["street", "office"],
         "hooks": ["冰箱里还有食材", "阳台上能看到城市夜景"],
+    },
+    "office": {
+        "title": "顶层办公室",
+        "summary": "玻璃幕墙外是夜色和城市灯火，办公桌上留着文件和一杯未动的咖啡。",
+        "exits": ["home", "street", "cafe"],
+        "hooks": ["你们的交谈变得更专注", "文件夹里有几份未签署的资料需要处理"],
     },
     "cafe": {
         "title": "咖啡店",
@@ -485,6 +503,7 @@ BOT1_MOVE_KEYWORDS = {
 
 BOT3_MOVE_KEYWORDS_FALLBACK = {
     "home": ["回家", "回去", "回到家", "去家里", "回我们家"],
+    "office": ["去办公室", "去Mori Tower", "去顶层办公室", "去你办公室", "去办公室吧"],
     "cafe": ["去咖啡店", "喝咖啡", "去店里", "找个店坐坐"],
     "park": ["去公园", "散步", "走走", "吹吹风"],
     "street": ["出门", "上街", "回到街上"],
@@ -571,6 +590,13 @@ _SCENE_KEYWORDS: dict[str, list[str]] = {
         "RoppongiHills",
         "六本木",
         "六本木公寓",
+    ],
+    "office": [
+        "办公室",
+        "Mori Tower",
+        "MoriTower",
+        "顶层办公室",
+        "你的办公室",
     ],
     "cafe": [
         "咖啡馆",
@@ -972,6 +998,7 @@ def _build_config() -> dict:
         "MEMORY_MAX_CONTEXT_CHARS", "MEMORY_FLUSH_HISTORY_TURNS", "MEMORY_FLUSH_ESTIMATED_TOKENS",
         "MEMORY_INDEX_PATH", "MEMORY_EMBEDDING_PROVIDER", "MEMORY_MAX_RESULTS", "MEMORY_MAX_SNIPPET_CHARS",
         "STORY_LLM_SCENE_RECONCILE",
+        "FORCE_TWO_PERSON_ZERO",
     ]
     env = {k: _mask_env_value(k, (os.environ.get(k) or "").strip()) for k in env_vars}
 
@@ -3641,6 +3668,8 @@ def _infer_two_person_from_last_two_rounds(
     xai_key: str = "",
 ) -> tuple[str, str, str, str, str]:
     """Infer whether last two rounds contain explicit interactions, extract behavior details, and infer genders."""
+    if _FORCE_TWO_PERSON_ZERO:
+        return "0", "", "male", "female", ""
     pairs = list(rounds or [])
     if len(pairs) < 2:
         return "0", "", "male", "female", ""
