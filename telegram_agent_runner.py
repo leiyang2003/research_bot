@@ -3649,7 +3649,7 @@ def _infer_two_person_from_last_two_rounds(
     except Exception:
         return "0", "", "male", "female", ""
     raw_toggle = payload.get("two_person", "0")
-    if str(raw_toggle).strip() in {"1", "true", "True", "TRUE", "yes", "on", "male_female"}:
+    if str(raw_toggle).strip() in {"1", "true", "True", "TRUE"}:
         toggle = "1"
     else:
         toggle = "0"
