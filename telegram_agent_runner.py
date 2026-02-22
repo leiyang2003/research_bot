@@ -3793,6 +3793,7 @@ def _build_now_prompt(
         "Create one English prompt for xAI Imagine.\n"
         "Requirements:\n"
         "- One character only, close portrait style.\n"
+        "- Render exactly one character in the final image, no second character, no crowd, no group composition.\n"
         "- Include appearance, posture, expression, scene, lighting, and composition.\n"
         "- Do not add extra explanation. Return only one line prompt.\n"
         f"{_get_nsfw_system_hint()}"
@@ -4077,6 +4078,9 @@ def _generate_now_image(
         chat_backend,
         xai_key,
     )
+    if _FORCE_TWO_PERSON_ZERO:
+        two_person_toggle = "0"
+        two_person_details = ""
     if interaction_err:
         two_person_toggle = "0"
         two_person_details = ""
