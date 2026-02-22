@@ -73,7 +73,6 @@ import ChatBot_OpenClaw as _cb
 stream_chat = _cb.stream_chat
 _append_conversation_log = _cb._append_conversation_log
 _history_to_tuples = _cb._history_to_tuples
-from bot3_plot_director import plan_actions_with_llm as _bot3_plan_actions
 
 # Import run_snap from dynamic-prompt (Visual Snapshot)
 import importlib.util
@@ -131,6 +130,9 @@ BOT3_PROGRESS_HEADER_ENABLED = os.environ.get("BOT3_PROGRESS_HEADER", "0").strip
 _STORY_PROACTIVE_ENABLED = BOT1_PROACTIVE_ENABLED if _bot_id == "bot_1" else BOT3_PROACTIVE_ENABLED
 _STORY_PROGRESS_HEADER_ENABLED = (
     BOT1_PROGRESS_HEADER_ENABLED if _bot_id == "bot_1" else BOT3_PROGRESS_HEADER_ENABLED
+)
+_STORY_LLM_SCENE_RECONCILE = (
+    os.environ.get("STORY_LLM_SCENE_RECONCILE", "0").strip().lower() in ("1", "true", "yes", "on")
 )
 REPORT_EXPORT_MASTER_ENABLED = os.environ.get("REPORT_EXPORT_GIT_ENABLED", None)
 _bot4_state_locks: dict[int, asyncio.Lock] = {}
@@ -682,6 +684,57 @@ def _normalize_scene_text_to_id(text: str) -> str:
     return ""
 
 
+def _detect_scene_intent_from_keywords(user_text: str, move_keywords: dict[str, list[str]]) -> str | None:
+    text = (user_text or "").strip().lower()
+    if not text:
+        return None
+    for scene_id, keywords in (move_keywords or {}).items():
+        for keyword in keywords or []:
+            if not keyword:
+                continue
+            if keyword.lower() in text:
+                return scene_id
+    return None
+
+
+def _build_scene_turn_actions(
+    story_state: dict,
+    user_text: str,
+    scenes: dict[str, dict],
+    move_keywords: dict[str, list[str]],
+    *,
+    llm_fallback: bool = False,
+    history: list[tuple[str, str]] | None = None,
+    xai_api_key: str = "",
+) -> list[dict]:
+    actions: list[dict] = []
+    if not isinstance(story_state, dict):
+        return actions
+
+    current_scene = _normalize_story_scene(story_state.get("current_scene"))
+    candidate = _detect_scene_intent_from_keywords(user_text, move_keywords)
+    if not candidate:
+        candidate = _normalize_scene_text_to_id(user_text)
+    if candidate and candidate in scenes and candidate != current_scene:
+        actions.append(
+            {"type": "MOVE_SCENE", "target_scene": candidate, "reason": "用户表达了场景切换意图"}
+        )
+        return actions
+
+    if not llm_fallback:
+        return actions
+
+    if not isinstance(history, list):
+        history = [(user_text, "")]
+    resolved = _infer_scene_from_history(history, xai_key=xai_api_key, fallback_scene_id=current_scene)
+    resolved = _normalize_scene_text_to_id(resolved)
+    if resolved and resolved in scenes and resolved != current_scene:
+        actions.append(
+            {"type": "MOVE_SCENE", "target_scene": resolved, "reason": "LLM 场景归一推断"}
+        )
+    return actions
+
+
 def _infer_scene_from_history(history: list[tuple[str, str]], xai_key: str = "", fallback_scene_id: str = "") -> str:
     """Infer current scene from history using LLM and return scene id."""
     xai_key = (xai_key or "").strip() or (os.environ.get("XAI_API_KEY") or "").strip()
@@ -775,26 +828,26 @@ def _story_state_scene_title(story_state: dict | None) -> str:
 def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_reply: str) -> None:
     if not isinstance(story_state, dict):
         return
-    combined = f"{(user_msg or '').strip()}\n{(assistant_reply or '').strip()}".strip()
-    if not combined:
+    if not _STORY_LLM_SCENE_RECONCILE:
         return
-    fallback_scene = _normalize_story_scene(story_state.get("current_scene"))
-    target_scene = _infer_scene_from_history([(user_msg, assistant_reply)], fallback_scene_id=fallback_scene)
-    if not target_scene:
-        target_scene = _extract_scene_id_from_text(combined)
-    target_scene = _normalize_story_scene(target_scene or fallback_scene)
-    if not target_scene:
-        return
-    target_title = BOT3_SCENES.get(target_scene, {}).get("title", "")
-    if not target_title:
-        return
-    current_scene = _normalize_story_scene(story_state.get("current_scene"))
-    if target_scene == current_scene:
-        return
-    story_state["current_scene"] = target_scene
-    story_state["recent_events"] = story_state.get("recent_events", [])[-8:]
-    story_state["recent_events"].append(f"场景切换到{target_title}")
-    story_state["recent_events"] = story_state["recent_events"][-8:]
+    actions = _build_scene_turn_actions(
+        story_state=story_state,
+        user_text=user_msg,
+        scenes=BOT3_SCENES,
+        move_keywords=BOT3_MOVE_KEYWORDS,
+        llm_fallback=True,
+        history=[(user_msg, assistant_reply)],
+        xai_api_key=os.environ.get("XAI_API_KEY", ""),
+    )
+    _scene_execute_actions(story_state, actions)
+
+
+def _append_scene_track_prefix(story_state: dict | None, text: str) -> str:
+    tracked_scene = _story_state_scene_title(story_state).strip() or "未知场景"
+    scene_track_prefix = f"【场景跟踪】当前场景-{tracked_scene}"
+    if text:
+        return f"{scene_track_prefix}\n\n{text}"
+    return scene_track_prefix
 
 
 def _remove_scene_track_lines(text: str) -> str:
@@ -837,7 +890,7 @@ def _sanitize_story_state(raw: object) -> dict:
     return state
 
 
-def _bot3_execute_actions(story_state: dict, actions: list[dict]) -> list[str]:
+def _scene_execute_actions(story_state: dict, actions: list[dict]) -> list[str]:
     notes: list[str] = []
     for action in actions:
         action_type = action.get("type")
@@ -871,7 +924,7 @@ def _bot3_execute_actions(story_state: dict, actions: list[dict]) -> list[str]:
     return notes
 
 
-def _bot3_runtime_prompt(story_state: dict) -> str:
+def _scene_runtime_prompt(story_state: dict) -> str:
     scene_id = _normalize_story_scene(story_state.get("current_scene"))
     scene = BOT3_SCENES[scene_id]
     recent = story_state.get("recent_events", [])[-5:]
@@ -884,12 +937,12 @@ def _bot3_runtime_prompt(story_state: dict) -> str:
         f"reachable_scenes: {exits}\n"
         "recent_story_events:\n"
         f"{recent_text}\n"
-        "Instruction: Keep continuity with current scene. You may proactively advance the story naturally, "
-        "and when user asks to move scene, follow it smoothly."
+        "Instruction: Keep continuity with current scene. Do not proactively advance scene without explicit user request. "
+        "When user asks to move scene, follow it smoothly."
     )
 
 
-def _bot3_progress_header(actions: list[dict], state_before: dict, state_after: dict) -> str:
+def _scene_progress_header(actions: list[dict], state_before: dict, state_after: dict) -> str:
     before_scene = BOT3_SCENES.get(_normalize_story_scene(state_before.get("current_scene")), {}).get("title", "")
     after_scene = BOT3_SCENES.get(_normalize_story_scene(state_after.get("current_scene")), {}).get("title", "")
     if not before_scene:
@@ -918,6 +971,7 @@ def _build_config() -> dict:
         "GROK_CHAT_MODEL", "GROK_API_KEY", "DASHSCOPE_API_KEY", "SNAP_CHAT_BACKEND", "SNAP_DISABLE_LAN_FALLBACK",
         "MEMORY_MAX_CONTEXT_CHARS", "MEMORY_FLUSH_HISTORY_TURNS", "MEMORY_FLUSH_ESTIMATED_TOKENS",
         "MEMORY_INDEX_PATH", "MEMORY_EMBEDDING_PROVIDER", "MEMORY_MAX_RESULTS", "MEMORY_MAX_SNIPPET_CHARS",
+        "STORY_LLM_SCENE_RECONCILE",
     ]
     env = {k: _mask_env_value(k, (os.environ.get(k) or "").strip()) for k in env_vars}
 
@@ -4163,7 +4217,13 @@ async def cmd_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     story_state = _sanitize_story_state(state.get("story_state")) if IS_BOT_STORY_ENABLED else None
     if story_state:
-        updated_scene = _infer_scene_from_history(history, fallback_scene_id=story_state.get("current_scene") or "")
+        updated_scene = ""
+        if _STORY_LLM_SCENE_RECONCILE:
+            updated_scene = _infer_scene_from_history(
+                history,
+                xai_key=os.environ.get("XAI_API_KEY", ""),
+                fallback_scene_id=story_state.get("current_scene") or "",
+            )
         if updated_scene:
             story_state["current_scene"] = _normalize_story_scene(updated_scene)
             state["story_state"] = story_state
@@ -4763,26 +4823,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     full_reply = ""
     history_for_state = list(state["history"])
     call_character_prompt = state["character_prompt"]
-    bot3_action_notes: list[str] = []
-    bot3_progress_text: str | None = None
+    scene_action_notes: list[str] = []
+    scene_progress_text: str | None = None
 
-    if IS_BOT_STORY_ENABLED and _STORY_PROACTIVE_ENABLED and not IS_BOT3:
+    if IS_BOT_STORY_ENABLED and _STORY_PROACTIVE_ENABLED:
         story_state = _sanitize_story_state(state.get("story_state"))
         story_state_before = dict(story_state)
         story_state["turn_count"] = int(story_state.get("turn_count", 0)) + 1
-        actions = _bot3_plan_actions(
+        actions = _build_scene_turn_actions(
             story_state=story_state,
             user_text=user_msg,
-            history=state["history"],
             scenes=BOT3_SCENES,
             move_keywords=BOT3_MOVE_KEYWORDS,
-            chat_backend="grok",
-            xai_api_key=os.environ.get("XAI_API_KEY", ""),
         )
-        bot3_action_notes = _bot3_execute_actions(story_state, actions)
-        bot3_progress_text = _bot3_progress_header(actions, story_state_before, story_state)
+        scene_action_notes = _scene_execute_actions(story_state, actions)
+        scene_progress_text = _scene_progress_header(actions, story_state_before, story_state)
         state["story_state"] = story_state
-        call_character_prompt = (state["character_prompt"] or "") + "\n\n" + _bot3_runtime_prompt(story_state)
+        call_character_prompt = (state["character_prompt"] or "") + "\n\n" + _scene_runtime_prompt(story_state)
 
     for h, _m, _s, wav_path in stream_chat(
         call_character_prompt,
@@ -4804,30 +4861,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 full_reply = last_asst or ""
                 history_for_state = [(u, a) for u, a in pairs]
 
-    if bot3_action_notes:
-        action_prefix = " ".join(bot3_action_notes).strip()
+    if scene_action_notes:
+        action_prefix = " ".join(scene_action_notes).strip()
         full_reply = (f"{action_prefix}\n\n{full_reply}").strip() if full_reply else action_prefix
         if history_for_state:
             last_user, _last_asst = history_for_state[-1]
             history_for_state[-1] = (last_user, full_reply)
 
-    if bot3_progress_text and _STORY_PROGRESS_HEADER_ENABLED:
+    if scene_progress_text and _STORY_PROGRESS_HEADER_ENABLED:
         if full_reply:
-            full_reply = f"{bot3_progress_text}\n\n{full_reply}"
+            full_reply = f"{scene_progress_text}\n\n{full_reply}"
         else:
-            full_reply = bot3_progress_text
+            full_reply = scene_progress_text
 
     if IS_BOT_STORY_ENABLED:
         story_state = _sanitize_story_state(state.get("story_state"))
         _update_story_scene_from_text(story_state, user_msg, full_reply)
         state["story_state"] = story_state
         full_reply = _remove_scene_track_lines(full_reply)
-        tracked_scene = _story_state_scene_title(story_state).strip() or "未知场景"
-        scene_track_prefix = f"【场景跟踪】当前场景-{tracked_scene}"
-        if full_reply:
-            full_reply = f"{scene_track_prefix}\n\n{full_reply}"
-        else:
-            full_reply = scene_track_prefix
+        full_reply = _append_scene_track_prefix(story_state, full_reply)
 
     state["history"] = history_for_state
     _append_conversation_log(state["character_prompt"], user_msg, full_reply)
