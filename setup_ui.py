@@ -30,11 +30,20 @@ SHARED_ENV_KEYS = (
     "SNAP_CHAT_BACKEND",
     "SNAP_DISABLE_LAN_FALLBACK",
 )
-
 GROK_MODEL_CHOICES = (
     "grok-4-fast-reasoning",
 )
 DEFAULT_GROK_CHAT_MODEL = "grok-4-fast-reasoning"
+
+
+def _normalize_grok_chat_model(model: str | None) -> str:
+    """Normalize model field and remove deprecated choices."""
+    normalized = (model or "").strip()
+    if not normalized or normalized == "grok-4-0709":
+        return DEFAULT_GROK_CHAT_MODEL
+    if normalized == "grok-4":
+        return "grok-4-fast-reasoning"
+    return normalized
 
 
 def load_config() -> dict:
@@ -70,7 +79,7 @@ def load_config() -> dict:
                 "name": "QX",
                 "enabled": True,
                 "telegram_bot_token": token,
-                "grok_chat_model": (os.environ.get("GROK_CHAT_MODEL") or DEFAULT_GROK_CHAT_MODEL).strip() or DEFAULT_GROK_CHAT_MODEL,
+                "grok_chat_model": _normalize_grok_chat_model(os.environ.get("GROK_CHAT_MODEL")),
                 "persona_text": persona_text,
                 "persona_filename": Path(persona_file).name if persona_file else "Ani.txt",
                 "workspace": workspace,
@@ -174,7 +183,7 @@ def save_agent(
         "name": name,
         "enabled": True,
         "telegram_bot_token": token,
-        "grok_chat_model": grok_chat_model.strip() if grok_chat_model else DEFAULT_GROK_CHAT_MODEL,
+        "grok_chat_model": _normalize_grok_chat_model(grok_chat_model),
         "persona_text": (persona_text or "").strip(),
         "persona_filename": persona_filename,
         "workspace": f"workspace/{slot_id}",
@@ -213,7 +222,7 @@ def load_agent_into_form(agent_id: str) -> tuple[str, str, str, str, str, str, b
         token,  # show full token in form when editing (user can leave as-is or replace)
         agent.get("persona_text", ""),
         agent.get("persona_filename", "persona.txt"),
-        (agent.get("grok_chat_model") or DEFAULT_GROK_CHAT_MODEL),
+        _normalize_grok_chat_model(agent.get("grok_chat_model")),
         _as_bool(agent.get("bot3_progress_header", False)),
     )
 
@@ -231,7 +240,7 @@ def _write_env_for_agent(agent_id: str) -> Path | None:
             env_lines.append(f"{key}={val}")
     env_lines.append(f"TELEGRAM_BOT_TOKEN={agent.get('telegram_bot_token', '')}")
     env_lines.append(f"CHATBOT_WORKSPACE={agent.get('workspace', '')}")
-    grok_model = (agent.get("grok_chat_model") or "").strip()
+    grok_model = _normalize_grok_chat_model(agent.get("grok_chat_model"))
     if grok_model:
         env_lines.append(f"GROK_CHAT_MODEL={grok_model}")
     else:
