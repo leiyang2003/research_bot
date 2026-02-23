@@ -8,7 +8,14 @@ import requests
 
 DEFAULT_LAN_CHAT_URL = "http://localhost:8000/v1/chat/completions"
 DEFAULT_GROK_CHAT_URL = "https://api.x.ai/v1/chat/completions"
-DEFAULT_GROK_MODEL = os.environ.get("GROK_CHAT_MODEL", "grok-3")
+def _normalize_grok_chat_model(model: str | None) -> str:
+    normalized = (model or "").strip()
+    if not normalized or normalized in {"grok-4-0709", "grok-4", "grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning"}:
+        return "grok-4-fast-reasoning"
+    return normalized
+
+
+DEFAULT_GROK_MODEL = _normalize_grok_chat_model(os.environ.get("GROK_CHAT_MODEL"))
 
 _DIRECTOR_SYSTEM_PROMPT = (
     "你是一个互动剧情导演。你的唯一任务是判断这一轮是否应该推进剧情。\n"

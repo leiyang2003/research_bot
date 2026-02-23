@@ -81,7 +81,14 @@ TEMPERATURE = 0.7
 
 # --- Chat: Grok AI (xAI) ---
 XAI_CHAT_URL = "https://api.x.ai/v1/chat/completions"
-GROK_CHAT_MODEL = os.environ.get("GROK_CHAT_MODEL", "grok-4-fast-reasoning")
+def _normalize_grok_chat_model(model: str | None) -> str:
+    normalized = (model or "").strip()
+    if not normalized or normalized in {"grok-4-0709", "grok-4", "grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning"}:
+        return "grok-4-fast-reasoning"
+    return normalized
+
+
+GROK_CHAT_MODEL = _normalize_grok_chat_model(os.environ.get("GROK_CHAT_MODEL"))
 
 
 def _get_chat_config(backend: str, xai_key: str = "") -> tuple[str, dict]:

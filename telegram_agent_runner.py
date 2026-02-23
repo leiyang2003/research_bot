@@ -40,6 +40,17 @@ except Exception:
 
 load_dotenv(_script_dir / ".env")
 
+
+def _normalize_grok_chat_model(model: str | None) -> str:
+    """Keep Grok model config aligned with allowed production model."""
+    normalized = (model or "").strip()
+    if not normalized or normalized in {"grok-4-0709", "grok-4", "grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning"}:
+        return "grok-4-fast-reasoning"
+    return normalized
+
+
+os.environ["GROK_CHAT_MODEL"] = _normalize_grok_chat_model(os.environ.get("GROK_CHAT_MODEL"))
+
 # Determine bot id first, then load persona.
 _workspace_env = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
 if _workspace_env:
@@ -3294,7 +3305,7 @@ def _build_single_turn_chat(
         "stream": False,
     }
     if (chat_backend or "grok").strip().lower() == "grok":
-        payload["model"] = os.environ.get("GROK_CHAT_MODEL", "grok-4")
+        payload["model"] = os.environ.get("GROK_CHAT_MODEL", "grok-4-fast-reasoning")
     try:
         resp = requests.post(url, headers=headers, json=payload, timeout=60)
         resp.raise_for_status()
