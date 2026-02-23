@@ -371,7 +371,7 @@ def _fetch_news_via_xai(
     if not api_key:
         return []
 
-    model = (os.getenv("GROK_CHAT_MODEL") or "grok-4").strip()
+    model = (os.getenv("GROK_CHAT_MODEL") or "grok-4-fast-reasoning").strip()
     categories_text = ", ".join(active_categories)
     target_count = max(2, min_total)
 

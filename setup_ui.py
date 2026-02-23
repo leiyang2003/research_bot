@@ -32,11 +32,9 @@ SHARED_ENV_KEYS = (
 )
 
 GROK_MODEL_CHOICES = (
-    "grok-4",
-    "grok-4-1-fast-reasoning",
-    "grok-4-1-fast-non-reasoning",
+    "grok-4-fast-reasoning",
 )
-DEFAULT_GROK_CHAT_MODEL = "grok-4"
+DEFAULT_GROK_CHAT_MODEL = "grok-4-fast-reasoning"
 
 
 def load_config() -> dict:

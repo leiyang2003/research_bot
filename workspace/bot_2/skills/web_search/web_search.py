@@ -496,7 +496,7 @@ def _fetch_items_via_llm(query: str, min_items: int = 4) -> list[dict[str, str]]
     api_key = (os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY") or "").strip()
     if not api_key:
         return []
-    model = (os.getenv("GROK_CHAT_MODEL") or "grok-4").strip()
+    model = (os.getenv("GROK_CHAT_MODEL") or "grok-4-fast-reasoning").strip()
 
     user_prompt = (
         "Use live web search and return JSON only.\n"
@@ -568,7 +568,7 @@ def _llm_report(query: str, items: list[dict[str, str]]) -> str:
     api_key = (os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY") or "").strip()
     if not api_key:
         return ""
-    model = (os.getenv("GROK_CHAT_MODEL") or "grok-4").strip()
+    model = (os.getenv("GROK_CHAT_MODEL") or "grok-4-fast-reasoning").strip()
     payload = {
         "model": model,
         "messages": [

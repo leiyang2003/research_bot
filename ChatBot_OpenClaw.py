@@ -81,7 +81,7 @@ TEMPERATURE = 0.7
 
 # --- Chat: Grok AI (xAI) ---
 XAI_CHAT_URL = "https://api.x.ai/v1/chat/completions"
-GROK_CHAT_MODEL = os.environ.get("GROK_CHAT_MODEL", "grok-3")
+GROK_CHAT_MODEL = os.environ.get("GROK_CHAT_MODEL", "grok-4-fast-reasoning")
 
 
 def _get_chat_config(backend: str, xai_key: str = "") -> tuple[str, dict]:
@@ -475,7 +475,7 @@ def _call_grok_for_game_guide(message: str) -> str:
     Use Grok (xAI) chat completions API to fetch up-to-date game guide info.
     Requires GROK_API_KEY in environment.
     """
-    api_key = (os.environ.get("GROK_API_KEY") or "").strip()
+    api_key = (os.environ.get("GROK_API_KEY") or os.environ.get("XAI_API_KEY") or "").strip()
     if not api_key:
         return "当前未配置 GROK_API_KEY，暂时无法通过 Grok 获取游戏攻略。你可以先简单描述游戏和进度，我会用已有知识帮你分析。"
     try:
@@ -489,7 +489,7 @@ def _call_grok_for_game_guide(message: str) -> str:
             f"\n\n{_current_time_context()}"
         )
         payload = {
-            "model": "grok-4",
+            "model": GROK_CHAT_MODEL,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": message},
@@ -879,8 +879,10 @@ def run_memory_extract_and_append(
 
 
 def _extract_grok_response_metadata(resp: requests.Response, chunk: dict | None = None) -> dict[str, str]:
-    """Best-effort extraction of response/session IDs from Grok payload/headers."""
+    """Best-effort extraction of response/session IDs and usage from Grok payload/headers."""
     meta: dict[str, str] = {}
+    if GROK_CHAT_MODEL:
+        meta["grok_model"] = GROK_CHAT_MODEL
     if isinstance(chunk, dict):
         if not meta.get("grok_response_id"):
             rid = chunk.get("id")
@@ -894,6 +896,12 @@ def _extract_grok_response_metadata(resp: requests.Response, chunk: dict | None 
             sid = delta.get("session_id")
             if sid:
                 meta["grok_session_id"] = str(sid).strip()
+        usage = chunk.get("usage")
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                val = usage.get(key)
+                if val is not None:
+                    meta[f"usage_{key}"] = str(val)
     headers = getattr(resp, "headers", None)
     if isinstance(headers, dict):
         if not meta.get("grok_response_id"):
@@ -916,7 +924,12 @@ def _extract_grok_response_metadata(resp: requests.Response, chunk: dict | None 
     return meta
 
 
-def _append_conversation_log(character_prompt: str, user_msg: str, assistant_reply: str, extra_meta: dict[str, str] | None = None) -> None:
+def _append_conversation_log(
+    character_prompt: str,
+    user_msg: str,
+    assistant_reply: str,
+    extra_meta: dict[str, str] | dict[str, object] | None = None,
+) -> None:
     """Append one turn to conversations.jsonl. Creates chat_logs dir if needed."""
     if not (user_msg or assistant_reply):
         return
@@ -935,10 +948,34 @@ def _append_conversation_log(character_prompt: str, user_msg: str, assistant_rep
         if isinstance(extra_meta, dict):
             rid = (extra_meta.get("grok_response_id") or "").strip() if isinstance(extra_meta.get("grok_response_id"), str) else ""
             sid = (extra_meta.get("grok_session_id") or "").strip() if isinstance(extra_meta.get("grok_session_id"), str) else ""
+            model = (extra_meta.get("grok_model") or "").strip() if isinstance(extra_meta.get("grok_model"), str) else ""
+            usage_prompt = (
+                extra_meta.get("usage_prompt_tokens")
+                if isinstance(extra_meta.get("usage_prompt_tokens"), (str, int))
+                else ""
+            )
+            usage_completion = (
+                extra_meta.get("usage_completion_tokens")
+                if isinstance(extra_meta.get("usage_completion_tokens"), (str, int))
+                else ""
+            )
+            usage_total = (
+                extra_meta.get("usage_total_tokens")
+                if isinstance(extra_meta.get("usage_total_tokens"), (str, int))
+                else ""
+            )
+            if model:
+                record["grok_model"] = model
             if rid:
                 record["grok_response_id"] = rid
             if sid:
                 record["grok_session_id"] = sid
+            if usage_prompt != "":
+                record["grok_usage_prompt_tokens"] = int(usage_prompt) if str(usage_prompt).isdigit() else usage_prompt
+            if usage_completion != "":
+                record["grok_usage_completion_tokens"] = int(usage_completion) if str(usage_completion).isdigit() else usage_completion
+            if usage_total != "":
+                record["grok_usage_total_tokens"] = int(usage_total) if str(usage_total).isdigit() else usage_total
         with open(CONVERSATIONS_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
@@ -1599,7 +1636,12 @@ def stream_chat(
         user_msg = (message or "").strip()
         guide = _call_grok_for_game_guide(user_msg)
         full = guide or "我暂时无法获取该游戏的攻略，你可以稍后再试，或告诉我更多细节让我用已有知识帮你分析。"
-        _append_conversation_log(character_prompt or "", user_msg, full)
+        _append_conversation_log(
+            character_prompt or "",
+            user_msg,
+            full,
+            extra_meta={"grok_model": GROK_CHAT_MODEL},
+        )
         yield _tuples_to_messages(tuples + [[user_msg, full]]), "", "", None
         return
 
@@ -1623,6 +1665,8 @@ def stream_chat(
     url, headers = _get_chat_config(chat_backend or "lan", xai_api_key or "")
     if (chat_backend or "").strip().lower() == "grok":
         payload["model"] = GROK_CHAT_MODEL
+        if isinstance(payload.get("model"), str):
+            grok_model_name = payload["model"].strip()
     if (chat_backend or "").strip().lower() == "grok" and not (headers.get("Authorization") or "").replace("Bearer ", "").strip():
         yield _tuples_to_messages(tuples + [[message.strip(), "Grok AI 需要设置 XAI_API_KEY（.env 或环境变量）。"]]), "", "", None
         return
@@ -1697,6 +1741,14 @@ def stream_chat(
                         grok_meta["grok_response_id"] = chunk_meta["grok_response_id"]
                     if chunk_meta.get("grok_session_id"):
                         grok_meta["grok_session_id"] = chunk_meta["grok_session_id"]
+                    if chunk_meta.get("usage_prompt_tokens"):
+                        grok_meta["usage_prompt_tokens"] = chunk_meta["usage_prompt_tokens"]
+                    if chunk_meta.get("usage_completion_tokens"):
+                        grok_meta["usage_completion_tokens"] = chunk_meta["usage_completion_tokens"]
+                    if chunk_meta.get("usage_total_tokens"):
+                        grok_meta["usage_total_tokens"] = chunk_meta["usage_total_tokens"]
+            if isinstance(grok_meta.get("grok_model"), str) and not grok_meta["grok_model"]:
+                grok_meta["grok_model"] = grok_model_name
             delta = chunk.get("choices", [{}])[0].get("delta", {})
             part = delta.get("content") or ""
             full += part
@@ -1750,6 +1802,8 @@ def stream_chat(
                 }
                 if (chat_backend or "").strip().lower() == "grok":
                     payload2["model"] = GROK_CHAT_MODEL
+                    if isinstance(payload2.get("model"), str):
+                        grok_meta["grok_model"] = payload2["model"].strip()
                 resp2 = requests.post(
                     url,
                     headers=headers,
@@ -1758,6 +1812,20 @@ def stream_chat(
                 )
                 resp2.raise_for_status()
                 data2 = resp2.json()
+                if isinstance((data2 or {}).get("usage"), dict):
+                    usage = data2["usage"] or {}
+                    prompt_tokens = usage.get("prompt_tokens")
+                    completion_tokens = usage.get("completion_tokens")
+                    total_tokens = usage.get("total_tokens")
+                    if prompt_tokens is not None:
+                        grok_meta["usage_prompt_tokens"] = str(prompt_tokens)
+                    if completion_tokens is not None:
+                        grok_meta["usage_completion_tokens"] = str(completion_tokens)
+                    if total_tokens is not None:
+                        grok_meta["usage_total_tokens"] = str(total_tokens)
+                    model_name = (data2.get("model") or "").strip() if isinstance(data2.get("model"), str) else ""
+                    if model_name:
+                        grok_meta["grok_model"] = model_name
                 choice = (data2.get("choices") or [{}])[0]
                 full = (choice.get("message", {}).get("content") or "").strip() or full
             except Exception:
