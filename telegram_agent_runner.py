@@ -867,15 +867,23 @@ def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_re
         return
     if not _STORY_LLM_SCENE_RECONCILE:
         return
+    scene_hint_text = "\n".join([x for x in (user_msg or "", assistant_reply or "") if x]).strip()
+    if not scene_hint_text:
+        return
     actions = _build_scene_turn_actions(
         story_state=story_state,
-        user_text=user_msg,
+        user_text=scene_hint_text,
         scenes=BOT3_SCENES,
         move_keywords=BOT3_MOVE_KEYWORDS,
         llm_fallback=True,
         history=[(user_msg, assistant_reply)],
         xai_api_key=os.environ.get("XAI_API_KEY", ""),
     )
+    if actions:
+        print(
+            f"[runner] post-turn scene reconcile actions: {[a for a in actions]}",
+            flush=True,
+        )
     _scene_execute_actions(story_state, actions)
 
 
