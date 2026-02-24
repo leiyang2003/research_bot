@@ -20,6 +20,8 @@ services:
         value: REPLACE_WITH_GROK_API_KEY
       - key: GROK_CHAT_MODEL
         value: grok-4-fast-reasoning
+      - key: STORY_LLM_SCENE_RECONCILE
+        value: "1"
       - key: REPORT_EXPORT_GIT_ENABLED
         value: "0"
       - key: REPORT_EXPORT_TARGET

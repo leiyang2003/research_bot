@@ -49,14 +49,19 @@ def _normalize_grok_chat_model(model: str | None) -> str:
     return normalized
 
 
-os.environ["GROK_CHAT_MODEL"] = _normalize_grok_chat_model(os.environ.get("GROK_CHAT_MODEL"))
-
 # Determine bot id first, then load persona.
 _workspace_env = (os.environ.get("CHATBOT_WORKSPACE") or "").strip()
 if _workspace_env:
     _bot_id = Path(_workspace_env).name
 else:
     _bot_id = None
+
+if _bot_id:
+    _bot_env_path = _script_dir / f".env.{_bot_id}"
+    if _bot_env_path.exists():
+        load_dotenv(_bot_env_path)
+
+os.environ["GROK_CHAT_MODEL"] = _normalize_grok_chat_model(os.environ.get("GROK_CHAT_MODEL"))
 
 # Load character persona from TELEGRAM_PERSONA_FILE (path relative to script dir),
 # with hard preference for bot_1/bot_3 persona files on disk regardless of env path.
@@ -143,7 +148,11 @@ _STORY_PROGRESS_HEADER_ENABLED = (
     BOT1_PROGRESS_HEADER_ENABLED if _bot_id == "bot_1" else BOT3_PROGRESS_HEADER_ENABLED
 )
 _STORY_LLM_SCENE_RECONCILE = (
-    os.environ.get("STORY_LLM_SCENE_RECONCILE", "0").strip().lower() in ("1", "true", "yes", "on")
+    os.environ.get(
+        "STORY_LLM_SCENE_RECONCILE",
+        "1" if _bot_id == "bot_3" else "0",
+    ).strip().lower()
+    in ("1", "true", "yes", "on")
 )
 _FORCE_TWO_PERSON_ZERO = os.environ.get("FORCE_TWO_PERSON_ZERO", "0").strip().lower() in ("1", "true", "yes", "on")
 REPORT_EXPORT_MASTER_ENABLED = os.environ.get("REPORT_EXPORT_GIT_ENABLED", None)
@@ -482,9 +491,9 @@ BOT3_SCENES_FALLBACK = {
         "hooks": ["冰箱里还有食材", "阳台上能看到城市夜景"],
     },
     "office": {
-        "title": "顶层办公室",
+        "title": "办公室",
         "summary": "玻璃幕墙外是夜色和城市灯火，办公桌上留着文件和一杯未动的咖啡。",
-        "exits": ["home", "street", "cafe"],
+        "exits": ["home", "street", "cafe", "spa", "restaurant"],
         "hooks": ["你们的交谈变得更专注", "文件夹里有几份未签署的资料需要处理"],
     },
     "cafe": {
@@ -498,6 +507,24 @@ BOT3_SCENES_FALLBACK = {
         "summary": "夜风有点凉，树影在路灯下晃动。",
         "exits": ["street", "cafe"],
         "hooks": ["远处有人在遛狗", "长椅上适合坐下来谈心"],
+    },
+    "spa": {
+        "title": "美容院",
+        "summary": "白色瓷砖与温暖雾气交织，护肤香气和柔和灯光把空间包住。",
+        "exits": ["home", "office", "street", "restaurant"],
+        "hooks": ["蒸汽从玻璃上慢慢化开", "美容液的香气让心情放松了一点"],
+    },
+    "restaurant": {
+        "title": "餐厅",
+        "summary": "餐桌上摆着餐具与酒杯，酱香与烤香气混在细碎的爵士里。",
+        "exits": ["office", "street", "cafe", "spa", "club"],
+        "hooks": ["服务员刚送来热汤", "酒杯碰杯的清脆声停了又起"],
+    },
+    "club": {
+        "title": "银座俱乐部",
+        "summary": "吧台边灯光柔亮，低音和掌声像潮水，一秒都带着一点暗涌。",
+        "exits": ["home", "street", "restaurant", "office"],
+        "hooks": ["灯光变暗，谈话声都变得更细碎", "吧台乐队刚换了一个慢节奏"],
     },
 }
 
@@ -517,6 +544,9 @@ BOT3_MOVE_KEYWORDS_FALLBACK = {
     "office": ["去办公室", "去Mori Tower", "去顶层办公室", "去你办公室", "去办公室吧"],
     "cafe": ["去咖啡店", "喝咖啡", "去店里", "找个店坐坐"],
     "park": ["去公园", "散步", "走走", "吹吹风"],
+    "spa": ["去美容院", "去做美容", "去美容", "去美疗"],
+    "restaurant": ["去餐厅", "去意大利餐厅", "去Mirachi", "今晚去吃饭", "去晚餐", "去吃一顿"],
+    "club": ["去银座俱乐部", "去club", "去银座Club", "去夜店", "去俱乐部", "去Club"],
     "street": ["出门", "上街", "回到街上"],
 }
 
@@ -608,6 +638,32 @@ _SCENE_KEYWORDS: dict[str, list[str]] = {
         "MoriTower",
         "顶层办公室",
         "你的办公室",
+        "你的办公室在Mori Tower",
+    ],
+    "spa": [
+        "美容院",
+        "spa",
+        "SPA",
+        "美疗中心",
+        "做美容",
+        "美容",
+    ],
+    "restaurant": [
+        "餐厅",
+        "餐馆",
+        "意大利餐厅",
+        "Mirachi",
+        "晚餐",
+        "晚饭",
+        "吃饭",
+    ],
+    "club": [
+        "银座俱乐部",
+        "银座Club",
+        "club",
+        "Club",
+        "夜总会",
+        "俱乐部",
     ],
     "cafe": [
         "咖啡馆",
@@ -865,8 +921,6 @@ def _story_state_scene_title(story_state: dict | None) -> str:
 def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_reply: str) -> None:
     if not isinstance(story_state, dict):
         return
-    if not _STORY_LLM_SCENE_RECONCILE:
-        return
     scene_hint_text = "\n".join([x for x in (user_msg or "", assistant_reply or "") if x]).strip()
     if not scene_hint_text:
         return
@@ -875,7 +929,7 @@ def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_re
         user_text=scene_hint_text,
         scenes=BOT3_SCENES,
         move_keywords=BOT3_MOVE_KEYWORDS,
-        llm_fallback=True,
+        llm_fallback=_STORY_LLM_SCENE_RECONCILE,
         history=[(user_msg, assistant_reply)],
         xai_api_key=os.environ.get("XAI_API_KEY", ""),
     )
