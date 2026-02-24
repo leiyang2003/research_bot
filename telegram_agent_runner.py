@@ -924,18 +924,29 @@ def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_re
     if not isinstance(story_state, dict):
         return
     # 仅基于助手回复文本做场景推断（不再混入用户输入），若解析不出则保持场景不变。
-    scene_hint_text = (assistant_reply or "").strip()
-    if not scene_hint_text:
+    raw_reply = (assistant_reply or "").strip()
+    if not raw_reply:
         return
     actions = _build_scene_turn_actions(
         story_state=story_state,
-        user_text=scene_hint_text,
+        user_text=raw_reply,
         scenes=BOT3_SCENES,
         move_keywords=BOT3_MOVE_KEYWORDS,
-        llm_fallback=_STORY_LLM_SCENE_RECONCILE,
-        history=[("", assistant_reply)],
+        llm_fallback=False,
+        history=[("", raw_reply)],
         xai_api_key=os.environ.get("XAI_API_KEY", ""),
     )
+    if not actions and _STORY_LLM_SCENE_RECONCILE:
+        reply_without_prefix = _strip_leading_scene_track_prefix(raw_reply)
+        actions = _build_scene_turn_actions(
+            story_state=story_state,
+            user_text=reply_without_prefix,
+            scenes=BOT3_SCENES,
+            move_keywords=BOT3_MOVE_KEYWORDS,
+            llm_fallback=True,
+            history=[("", reply_without_prefix)],
+            xai_api_key=os.environ.get("XAI_API_KEY", ""),
+        )
     if actions:
         print(
             f"[runner] post-turn scene reconcile actions: {[a for a in actions]}",
@@ -967,6 +978,22 @@ def _remove_scene_track_lines(text: str) -> str:
         if line:
             cleaned_lines.append(line)
     return "\n".join(cleaned_lines).strip()
+
+
+def _strip_leading_scene_track_prefix(text: str) -> str:
+    """Remove only the first scene tracking line from assistant text, if present."""
+    if not isinstance(text, str):
+        return ""
+    raw = text.strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    if not lines:
+        return raw
+    first = lines[0].strip()
+    if re.search(r"^\s*【场景跟踪】(?:当前场景|目前场景)-", first):
+        return "\n".join(line for line in lines[1:] if line.strip()).strip()
+    return raw
 
 
 def _normalize_story_scene(scene_id: object) -> str:
