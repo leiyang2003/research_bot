@@ -61,7 +61,7 @@ def _llm_api_key() -> str:
 
 
 def _llm_model() -> str:
-    return (os.getenv("GROK_CHAT_MODEL") or "grok-4").strip()
+    return (os.getenv("GROK_CHAT_MODEL") or "grok-4-fast-reasoning").strip()
 
 
 def _safe_filename(value: str) -> str:
