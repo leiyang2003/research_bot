@@ -636,6 +636,8 @@ _SCENE_KEYWORDS: dict[str, list[str]] = {
         "办公室",
         "Mori Tower",
         "MoriTower",
+        "Mori Tower顶层办公室",
+        "MoriTower顶层办公室",
         "顶层办公室",
         "你的办公室",
         "你的办公室在Mori Tower",
@@ -921,7 +923,8 @@ def _story_state_scene_title(story_state: dict | None) -> str:
 def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_reply: str) -> None:
     if not isinstance(story_state, dict):
         return
-    scene_hint_text = "\n".join([x for x in (user_msg or "", assistant_reply or "") if x]).strip()
+    # 仅基于助手回复文本做场景推断（不再混入用户输入），若解析不出则保持场景不变。
+    scene_hint_text = (assistant_reply or "").strip()
     if not scene_hint_text:
         return
     actions = _build_scene_turn_actions(
@@ -930,7 +933,7 @@ def _update_story_scene_from_text(story_state: dict, user_msg: str, assistant_re
         scenes=BOT3_SCENES,
         move_keywords=BOT3_MOVE_KEYWORDS,
         llm_fallback=_STORY_LLM_SCENE_RECONCILE,
-        history=[(user_msg, assistant_reply)],
+        history=[("", assistant_reply)],
         xai_api_key=os.environ.get("XAI_API_KEY", ""),
     )
     if actions:
