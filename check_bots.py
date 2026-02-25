@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quick diagnostics for bot_1~bot_4 Telegram runners."""
+"""Quick diagnostics for bot_1~thought_keeper_bot Telegram runners."""
 
 from __future__ import annotations
 

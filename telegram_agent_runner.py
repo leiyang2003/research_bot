@@ -128,7 +128,7 @@ else:
     TELEGRAM_STATES_FILE = CHAT_LOG_DIR / "qx_states.json"
 
 IS_BOT3 = _bot_id == "bot_3" if _workspace_env else False
-IS_BOT4 = _bot_id == "bot_4" if _workspace_env else False
+IS_BOT4 = _bot_id == "thought_keeper_bot" if _workspace_env else False
 IS_BOT_STORY_ENABLED = _bot_id in {"bot_1", "bot_3"} if _workspace_env else False
 BOT4_PENDING_MODE = "awaiting_confirmation"
 BOT1_PROACTIVE_ENABLED = (
@@ -248,13 +248,13 @@ def _ensure_markdown_report_path(saved_path: str, report_body: str = "") -> str:
 
 
 def _is_bot2_email_enabled() -> bool:
-    if _bot_id != "bot_2":
+    if _bot_id != "research_bot":
         return False
     return _is_truthy_env(os.environ.get("BOT2_REPORT_EMAIL_ENABLED", os.environ.get("REPORT_EMAIL_ENABLED", "0")))
 
 
 def _is_bot4_daily_email_enabled() -> bool:
-    if _bot_id != "bot_4":
+    if _bot_id != "thought_keeper_bot":
         return False
     return _is_truthy_env(os.environ.get("BOT4_DAILY_MEMORY_EMAIL_ENABLED", os.environ.get("REPORT_EMAIL_ENABLED", "0")))
 
@@ -322,7 +322,7 @@ def _report_email_send(saved_path: str, subject_suffix: str, *, report_body: str
         return False
 
     report_name = os.path.basename(email_path or "")
-    subject = f"Telegram bot_2 report: {subject_suffix} - {report_name}"
+    subject = f"Telegram research_bot report: {subject_suffix} - {report_name}"
     msg = _build_report_email(subject, email_path, recipient, extra_body=report_body)
     return bool(msg)
 
@@ -392,7 +392,7 @@ def _send_bot4_memory_summary_email() -> str:
     recipient = _email_targets()
     if not recipient:
         return "No recipient configured"
-    msg = _build_report_email("Telegram bot_4 memory summary", summary, recipient, extra_body="Attached daily memory summary.")
+    msg = _build_report_email("Telegram thought_keeper_bot memory summary", summary, recipient, extra_body="Attached daily memory summary.")
     if not msg:
         return "Email send failed"
     return ""
@@ -2013,7 +2013,7 @@ def _infer_research_depth(text: str) -> str:
 
 
 def _is_reports_folder_query(text: str) -> bool:
-    if _bot_id != "bot_2":
+    if _bot_id != "research_bot":
         return False
     lower = (text or "").lower()
     if not lower:
@@ -2133,7 +2133,7 @@ def _extract_report_entities(text: str) -> list[str]:
 
 
 def _report_search_roots() -> list[str]:
-    if _bot_id != "bot_2":
+    if _bot_id != "research_bot":
         return []
     roots: list[str] = []
     seen: set[str] = set()
@@ -2188,7 +2188,7 @@ def _find_relevant_report_paths(
     top_k: int = 3,
     max_scan_paths: int = 300,
 ) -> list[str]:
-    if _bot_id != "bot_2":
+    if _bot_id != "research_bot":
         return []
     feature = _report_feature_from_query(query)
     date_tokens = set(_extract_report_date_tokens(query))
@@ -2254,8 +2254,8 @@ def _find_relevant_report_paths(
 
 
 def _answer_from_reports_only(user_msg: str) -> tuple[str, str]:
-    if _bot_id != "bot_2":
-        return "", "Report lookup is only enabled for bot_2."
+    if _bot_id != "research_bot":
+        return "", "Report lookup is only enabled for research_bot."
     if not _is_reports_folder_query(user_msg):
         return "", "Please ask report-related questions such as summary, comparison, or similarity first."
 
@@ -4602,7 +4602,7 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not IS_BOT4:
-        await update.message.reply_text("This command is only available in bot_4.")
+        await update.message.reply_text("This command is only available in thought_keeper_bot.")
         return
     chat_id = update.effective_chat.id
     memory_files = await asyncio.to_thread(_get_today_bot4_memory_files)
@@ -4623,7 +4623,7 @@ async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not IS_BOT4:
-        await update.message.reply_text("This command is only available in bot_4.")
+        await update.message.reply_text("This command is only available in thought_keeper_bot.")
         return
     chat_id = update.effective_chat.id
     async with _get_bot4_lock(chat_id):
@@ -4671,7 +4671,7 @@ async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not IS_BOT4:
-        await update.message.reply_text("This command is only available in bot_4.")
+        await update.message.reply_text("This command is only available in thought_keeper_bot.")
         return
     chat_id = update.effective_chat.id
     async with _get_bot4_lock(chat_id):
@@ -4703,7 +4703,7 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not IS_BOT4:
-        await update.message.reply_text("Voice messages are only enabled for bot_4.")
+        await update.message.reply_text("Voice messages are only enabled for thought_keeper_bot.")
         return
     if not update.message or not update.message.voice:
         return
@@ -4942,7 +4942,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    if _bot_id == "bot_2" and enable_skill_exec and _is_reports_folder_query(user_msg):
+    if _bot_id == "research_bot" and enable_skill_exec and _is_reports_folder_query(user_msg):
         reply, err = await asyncio.to_thread(_answer_from_reports_only, user_msg)
         if err:
             await send_text_chunked(context.bot, chat_id, f"我暂时没法直接读取报告：{err}。")

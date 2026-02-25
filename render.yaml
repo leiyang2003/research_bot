@@ -67,9 +67,9 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         value: REPLACE_WITH_TELEGRAM_BOT_2_TOKEN
       - key: CHATBOT_WORKSPACE
-        value: workspace/bot_2
+        value: workspace/research_bot
       - key: TELEGRAM_PERSONA_FILE
-        value: personas/bot_2/persona.txt
+        value: personas/research_bot/persona.txt
       - key: XAI_API_KEY
         value: REPLACE_WITH_XAI_API_KEY
       - key: OPENAI_API_KEY
@@ -181,9 +181,9 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         value: REPLACE_WITH_TELEGRAM_BOT_4_TOKEN
       - key: CHATBOT_WORKSPACE
-        value: workspace/bot_4
+        value: workspace/thought_keeper_bot
       - key: TELEGRAM_PERSONA_FILE
-        value: personas/bot_4/persona.txt
+        value: personas/thought_keeper_bot/persona.txt
       - key: XAI_API_KEY
         value: REPLACE_WITH_XAI_API_KEY
       - key: OPENAI_API_KEY
